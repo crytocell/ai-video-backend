@@ -1,19 +1,13 @@
 
+'use strict';
+
 const piperProvider = require('../providers/voice/piper');
 
 const MAX_TEXT_LENGTH = 3000;
 const MAX_DIALOGUE_LINES = 100;
 
-const ALLOWED_ACCENTS = [
-  'American',
-  'British',
-  'Nigerian',
-  'Neutral'
-];
-
-const ALLOWED_LANGUAGES = [
-  'English'
-];
+const ALLOWED_ACCENTS = ['American', 'British'];
+const ALLOWED_LANGUAGES = ['English'];
 
 function cleanText(value, field, maxLength = MAX_TEXT_LENGTH) {
   if (typeof value !== 'string' || !value.trim()) {
@@ -27,6 +21,32 @@ function cleanText(value, field, maxLength = MAX_TEXT_LENGTH) {
   }
 
   return result;
+}
+
+function normalizeAccent(value) {
+  const accent = String(value || 'American').trim().toLowerCase();
+
+  const match = ALLOWED_ACCENTS.find(
+    item => item.toLowerCase() === accent
+  );
+
+  if (!match) {
+    throw new Error(
+      'Unsupported voice accent. Choose American or British English.'
+    );
+  }
+
+  return match;
+}
+
+function normalizeLanguage(value) {
+  const language = String(value || 'English').trim().toLowerCase();
+
+  if (language !== 'english' && language !== 'en') {
+    throw new Error('Only English voice generation is currently supported.');
+  }
+
+  return 'English';
 }
 
 function normalizeVoiceSettings(settings = {}) {
@@ -52,22 +72,10 @@ function normalizeVoiceSettings(settings = {}) {
 function normalizeVoiceRequest(input = {}) {
   const text = cleanText(input.text, 'Speech text');
 
-  const accent = input.accent || 'American';
-
-  if (!ALLOWED_ACCENTS.includes(accent)) {
-    throw new Error('Unsupported voice accent.');
-  }
-
-  const language = input.language || 'English';
-
-  if (!ALLOWED_LANGUAGES.includes(language)) {
-    throw new Error('Unsupported voice language.');
-  }
-
   return {
     text,
-    language,
-    accent,
+    language: normalizeLanguage(input.language),
+    accent: normalizeAccent(input.accent),
     voiceModel: cleanText(
       input.voiceModel || 'default',
       'Voice model',
@@ -80,12 +88,14 @@ function normalizeVoiceRequest(input = {}) {
 }
 
 function getVoiceProvider(providerName) {
-  switch (providerName || 'piper') {
+  switch (String(providerName || 'piper').toLowerCase()) {
     case 'piper':
       return piperProvider;
 
     default:
-      throw new Error(`Voice provider "${providerName}" is not supported.`);
+      throw new Error(
+        `Voice provider "${providerName}" is not supported.`
+      );
   }
 }
 
@@ -94,7 +104,9 @@ async function generateSpeech(input, options = {}) {
   const provider = getVoiceProvider(options.provider || 'piper');
 
   if (typeof provider.generateSpeech !== 'function') {
-    throw new Error('The selected voice provider is not configured correctly.');
+    throw new Error(
+      'The selected voice provider is not configured correctly.'
+    );
   }
 
   const result = await provider.generateSpeech(request);
@@ -122,7 +134,9 @@ async function generateDialogue(dialogue, characterBible, options = {}) {
   }
 
   if (dialogue.length > MAX_DIALOGUE_LINES) {
-    throw new Error(`Dialogue cannot contain more than ${MAX_DIALOGUE_LINES} lines.`);
+    throw new Error(
+      `Dialogue cannot contain more than ${MAX_DIALOGUE_LINES} lines.`
+    );
   }
 
   if (!characterBible || !Array.isArray(characterBible.characters)) {
@@ -131,7 +145,6 @@ async function generateDialogue(dialogue, characterBible, options = {}) {
 
   const results = [];
 
-  // Generate one line at a time to avoid overwhelming a free worker.
   for (const [index, line] of dialogue.entries()) {
     const characterName = cleanText(
       line.character,
@@ -139,8 +152,8 @@ async function generateDialogue(dialogue, characterBible, options = {}) {
       100
     );
 
-    const character = characterBible.characters.find(
-      item => item.name.toLowerCase() === characterName.toLowerCase()
+    const character = characterBible.characters.find(item =>
+      String(item.name || '').toLowerCase() === characterName.toLowerCase()
     );
 
     if (!character) {
@@ -165,6 +178,7 @@ async function generateDialogue(dialogue, characterBible, options = {}) {
 
     results.push({
       lineNumber: index + 1,
+      characterId: character.id || null,
       character: character.name,
       text,
       delivery: line.delivery || '',
