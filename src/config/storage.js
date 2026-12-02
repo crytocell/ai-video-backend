@@ -1,11 +1,13 @@
 
+'use strict';
+
 const { getStore } = require('@netlify/blobs');
 
 const STORE_NAME = 'flow-ai-media';
 
-const MAX_FILE_SIZE = 100 * 1024 * 1024; // 100 MB
+const MAX_FILE_SIZE = 100 * 1024 * 1024;
 
-const ALLOWED_CONTENT_TYPES = [
+const ALLOWED_MIME_TYPES = [
   'video/mp4',
   'video/webm',
   'image/jpeg',
@@ -17,102 +19,193 @@ const ALLOWED_CONTENT_TYPES = [
 ];
 
 function getStorage() {
-  if (process.env.NODE_ENV === 'development') {
-    if (!process.env.NETLIFY_SITE_ID || !process.env.NETLIFY_AUTH_TOKEN) {
-      throw new Error(
-        'Netlify Blobs requires NETLIFY_SITE_ID and NETLIFY_AUTH_TOKEN outside Netlify.'
-      );
-    }
-  }
-
   return getStore({
-    name: STORE_NAME
+    name: STORE_NAME,
+    consistency: 'strong'
   });
 }
 
-function validateFile(contentType, size) {
-  if (!ALLOWED_CONTENT_TYPES.includes(contentType)) {
-    throw new Error('Unsupported media file type.');
+// ============================================
+// VALIDATION
+// ============================================
+
+function validateFile({ buffer, contentType }) {
+  if (!Buffer.isBuffer(buffer)) {
+    throw new Error('File data must be a Buffer.');
   }
 
-  if (!Number.isFinite(size) || size <= 0) {
-    throw new Error('Invalid file size.');
+  if (buffer.length === 0) {
+    throw new Error('Cannot upload an empty file.');
   }
 
-  if (size > MAX_FILE_SIZE) {
-    throw new Error('File exceeds the 100 MB storage limit.');
+  if (buffer.length > MAX_FILE_SIZE) {
+    throw new Error('File exceeds the 100 MB limit.');
+  }
+
+  if (!ALLOWED_MIME_TYPES.includes(contentType)) {
+    throw new Error('Unsupported file content type.');
   }
 
   return true;
 }
 
-function createStorageKey(userId, category, fileName) {
-  const safeUserId = String(userId).replace(/[^a-zA-Z0-9_-]/g, '');
+// ============================================
+// STORAGE KEY HELPERS
+// ============================================
 
-  const safeCategory = String(category)
-    .replace(/[^a-zA-Z0-9_-]/g, '');
-
-  const safeFileName = String(fileName)
-    .replace(/[^a-zA-Z0-9._-]/g, '_')
+function safeFileName(fileName) {
+  return String(fileName || 'file')
+    .replace(/[^a-zA-Z0-9._-]/g, '-')
+    .replace(/-+/g, '-')
     .slice(0, 120);
-
-  if (!safeUserId || !safeCategory || !safeFileName) {
-    throw new Error('Invalid storage key information.');
-  }
-
-  return `${safeUserId}/${safeCategory}/${Date.now()}-${safeFileName}`;
 }
 
-async function uploadMedia({
+function createStorageKey({
   userId,
   category,
   fileName,
-  contentType,
-  buffer
+  storageKey
 }) {
-  if (!Buffer.isBuffer(buffer)) {
-    throw new Error('Media content must be a Buffer.');
+  if (!userId || !category) {
+    throw new Error('User ID and category are required.');
   }
 
-  validateFile(contentType, buffer.length);
+  const prefix = `${userId}/${category}/`;
+
+  // Deterministic key supplied by an idempotent operation.
+  if (storageKey) {
+    const normalizedKey = String(storageKey);
+
+    if (
+      !normalizedKey.startsWith(prefix) ||
+      normalizedKey.includes('..') ||
+      normalizedKey.includes('\\')
+    ) {
+      throw new Error('Invalid deterministic storage key.');
+    }
+
+    return normalizedKey;
+  }
+
+  // Ordinary uploads receive unique keys.
+  return (
+    `${prefix}${Date.now()}-` +
+    safeFileName(fileName)
+  );
+}
+
+// ============================================
+// UPLOAD MEDIA
+// ============================================
+
+async function uploadMedia(input) {
+  const {
+    userId,
+    category,
+    fileName,
+    contentType,
+    buffer,
+    storageKey
+  } = input || {};
+
+  validateFile({
+    buffer,
+    contentType
+  });
+
+  const key = createStorageKey({
+    userId,
+    category,
+    fileName,
+    storageKey
+  });
 
   const store = getStorage();
 
-  const key = createStorageKey(
+  const metadata = {
     userId,
     category,
-    fileName
-  );
+    fileName: safeFileName(fileName),
+    contentType,
+    size: buffer.length,
+    uploadedAt: new Date().toISOString()
+  };
 
-  await store.set(key, buffer, {
-    metadata: {
-      userId: String(userId),
-      category: String(category),
-      fileName: String(fileName),
-      contentType,
-      uploadedAt: new Date().toISOString()
+  // Deterministic uploads must never overwrite an existing file.
+  if (storageKey) {
+    const result = await store.set(key, buffer, {
+      onlyIfNew: true,
+      metadata
+    });
+
+    if (result?.modified === false) {
+      const existing = await store.getWithMetadata(key, {
+        consistency: 'strong',
+        type: 'arrayBuffer'
+      });
+
+      if (!existing) {
+        throw new Error(
+          'Existing idempotent file could not be retrieved.'
+        );
+      }
+
+      const existingMetadata = existing.metadata || {};
+
+      if (
+        existingMetadata.userId !== userId ||
+        existingMetadata.category !== category
+      ) {
+        throw new Error(
+          'Existing storage object does not belong to this upload.'
+        );
+      }
+
+      const existingBuffer = Buffer.from(existing.data);
+
+      if (!existingBuffer.length) {
+        throw new Error('Existing storage object is empty.');
+      }
+
+      return {
+        key,
+        size: existingBuffer.length,
+        contentType:
+          existingMetadata.contentType || contentType,
+        existing: true
+      };
     }
-  });
+  } else {
+    await store.set(key, buffer, {
+      metadata
+    });
+  }
 
   return {
     key,
     size: buffer.length,
-    contentType
+    contentType,
+    existing: false
   };
 }
 
+// ============================================
+// RETRIEVE MEDIA
+// ============================================
+
 async function getMedia(key) {
-  if (!key || typeof key !== 'string') {
-    throw new Error('A valid media key is required.');
+  if (!key) {
+    throw new Error('Storage key is required.');
   }
 
   const store = getStorage();
 
   const result = await store.getWithMetadata(key, {
+    consistency: 'strong',
     type: 'arrayBuffer'
   });
 
-  if (!result || !result.data) {
+  if (!result) {
     return null;
   }
 
@@ -122,22 +215,32 @@ async function getMedia(key) {
   };
 }
 
+// ============================================
+// DELETE MEDIA
+// ============================================
+
 async function deleteMedia(key) {
-  if (!key || typeof key !== 'string') {
-    throw new Error('A valid media key is required.');
+  if (!key) {
+    throw new Error('Storage key is required.');
   }
 
   const store = getStorage();
 
   await store.delete(key);
 
-  return true;
+  return {
+    success: true,
+    key
+  };
 }
 
+// ============================================
+// EXPORTS
+// ============================================
+
 module.exports = {
-  STORE_NAME,
   MAX_FILE_SIZE,
-  ALLOWED_CONTENT_TYPES,
+  ALLOWED_MIME_TYPES,
   getStorage,
   validateFile,
   createStorageKey,
