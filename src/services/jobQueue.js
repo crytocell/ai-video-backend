@@ -1,6 +1,9 @@
 
+'use strict';
+
 const { getTable } = require('../config/database');
 
+const TABLE_NAME = 'GENERATION_JOBS';
 const MAX_ATTEMPTS = 3;
 
 const ALLOWED_JOB_TYPES = [
@@ -19,31 +22,23 @@ const ALLOWED_STATUSES = [
   'Cancelled'
 ];
 
-function escapeFormula(value) {
-  return String(value).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+function getJobsTable() {
+  return getTable(TABLE_NAME);
 }
 
-function requiredString(value, field, maxLength = 200) {
-  if (typeof value !== 'string' || !value.trim()) {
-    throw new Error(`${field} is required.`);
+function parseJson(value, fallback = null) {
+  if (value === undefined || value === null || value === '') {
+    return fallback;
   }
 
-  const result = value.trim();
-
-  if (result.length > maxLength) {
-    throw new Error(`${field} is too long.`);
+  if (typeof value === 'object') {
+    return value;
   }
-
-  return result;
-}
-
-function parsePayload(value) {
-  if (!value) return {};
 
   try {
     return JSON.parse(value);
-  } catch {
-    return {};
+  } catch (error) {
+    return fallback;
   }
 }
 
@@ -57,266 +52,370 @@ function formatJob(record) {
     userId: fields.UserId || null,
     projectId: fields.ProjectId || null,
     sceneId: fields.SceneId || null,
-    jobType: fields.JobType || 'video',
+    jobType: fields.JobType || null,
     provider: fields.Provider || null,
     providerTaskId: fields.ProviderTaskId || null,
     model: fields.Model || null,
     status: fields.Status || 'Queued',
     progress: Number(fields.Progress || 0),
     attempts: Number(fields.WorkerAttempts || 0),
-    payload: parsePayload(fields.InputPayload),
-    output: parsePayload(fields.OutputPayload),
+    payload: parseJson(fields.InputPayload, {}),
+    output: parseJson(fields.OutputPayload, null),
     error: fields.Error || null,
     storageKey: fields.StorageKey || null,
-    createdAt: fields.CreatedAt || null,
+    videoUrl: fields.VideoUrl || null,
+    idempotencyKey: fields.IdempotencyKey || null,
+    workerStartedAt: fields.WorkerStartedAt || null,
+    workerHeartbeatAt: fields.WorkerHeartbeatAt || null,
+    createdAt: fields.CreatedAt || record.createdTime || null,
     completedAt: fields.CompletedAt || null
   };
 }
 
-function getJobsTable() {
-  return getTable('GENERATION_JOBS');
-}
+function validateJobInput(input = {}) {
+  const {
+    userId,
+    projectId,
+    jobType
+  } = input;
 
-async function createJob(input) {
-  if (!input || typeof input !== 'object') {
-    throw new Error('Job details are required.');
+  if (!userId) {
+    throw new Error('User ID is required.');
   }
 
-  const userId = requiredString(input.userId, 'User ID');
-  const projectId = requiredString(input.projectId, 'Project ID');
-  const jobType = input.jobType || 'video';
+  if (!projectId) {
+    throw new Error('Project ID is required.');
+  }
 
   if (!ALLOWED_JOB_TYPES.includes(jobType)) {
-    throw new Error('Unsupported job type.');
+    throw new Error(`Unsupported job type: ${jobType}`);
   }
+}
 
-  const idempotencyKey = input.idempotencyKey
-    ? requiredString(input.idempotencyKey, 'Idempotency key', 150)
-    : null;
+// ============================================
+// CREATE JOB
+// ============================================
+
+async function createJob(input = {}) {
+  validateJobInput(input);
+
+  const {
+    userId,
+    projectId,
+    sceneId,
+    jobType,
+    provider,
+    model,
+    prompt,
+    duration,
+    aspectRatio,
+    payload,
+    idempotencyKey
+  } = input;
 
   const table = getJobsTable();
 
+  // Reuse an existing job with the same idempotency key.
   if (idempotencyKey) {
-    const formula =
-      `AND({UserId}='${escapeFormula(userId)}',` +
-      `{IdempotencyKey}='${escapeFormula(idempotencyKey)}')`;
+    const escaped = String(idempotencyKey).replace(/'/g, "\\'");
 
     const existing = await table.select({
-      filterByFormula: formula,
+      filterByFormula:
+        `{IdempotencyKey}='${escaped}'`,
       maxRecords: 1
     }).firstPage();
 
-    if (existing.length) {
-      return {
-        job: formatJob(existing[0]),
-        existing: true
-      };
+    if (existing.length > 0) {
+      const existingJob = formatJob(existing[0]);
+
+      if (existingJob.userId !== userId) {
+        throw new Error('Idempotency key belongs to another user.');
+      }
+
+      return existingJob;
     }
   }
 
   const now = new Date().toISOString();
 
   const fields = {
+    Name: `${jobType}-${Date.now()}`,
     UserId: userId,
     ProjectId: projectId,
     JobType: jobType,
-    Provider: input.provider || 'Pending',
-    Model: input.model || 'Pending',
     Status: 'Queued',
     Progress: 0,
     WorkerAttempts: 0,
-    InputPayload: JSON.stringify(input.payload || {}),
+    InputPayload: JSON.stringify(payload || {}),
     CreatedAt: now
   };
 
-  if (input.sceneId) fields.SceneId = String(input.sceneId);
-  if (input.prompt) fields.Prompt = String(input.prompt).slice(0, 30000);
-  if (input.duration != null) fields.Duration = Number(input.duration);
-  if (input.aspectRatio) fields.AspectRatio = input.aspectRatio;
+  if (sceneId) fields.SceneId = sceneId;
+  if (provider) fields.Provider = provider;
+  if (model) fields.Model = model;
+  if (prompt) fields.Prompt = prompt;
+  if (duration !== undefined) fields.Duration = duration;
+  if (aspectRatio) fields.AspectRatio = aspectRatio;
   if (idempotencyKey) fields.IdempotencyKey = idempotencyKey;
 
   const record = await table.create(fields);
 
-  return {
-    job: formatJob(record),
-    existing: false
-  };
+  return formatJob(record);
 }
 
+// ============================================
+// GET JOB
+// ============================================
+
 async function getJob(jobId) {
-  const id = requiredString(jobId, 'Job ID');
+  if (!jobId) {
+    throw new Error('Job ID is required.');
+  }
 
   try {
-    const record = await getJobsTable().find(id);
+    const record = await getJobsTable().find(jobId);
     return formatJob(record);
   } catch (error) {
-    if (error.statusCode) throw error;
+    if (
+      error.statusCode === 404 ||
+      error.error === 'NOT_FOUND'
+    ) {
+      return null;
+    }
 
-    const notFound = new Error('Generation job was not found.');
-    notFound.statusCode = 404;
-    throw notFound;
+    throw error;
   }
 }
 
+// ============================================
+// UPDATE JOB
+// ============================================
+
 async function updateJob(jobId, updates = {}) {
-  const id = requiredString(jobId, 'Job ID');
+  if (!jobId) {
+    throw new Error('Job ID is required.');
+  }
+
+  const table = getJobsTable();
   const fields = {};
 
-  if (updates.status) {
+  if (updates.status !== undefined) {
     if (!ALLOWED_STATUSES.includes(updates.status)) {
-      throw new Error('Invalid job status.');
+      throw new Error(
+        `Invalid job status: ${updates.status}`
+      );
     }
 
     fields.Status = updates.status;
+
+    if (
+      updates.status === 'Completed' ||
+      updates.status === 'Failed' ||
+      updates.status === 'Cancelled'
+    ) {
+      fields.CompletedAt = new Date().toISOString();
+    }
   }
 
-  if (updates.progress != null) {
+  if (updates.progress !== undefined) {
     const progress = Number(updates.progress);
 
-    if (!Number.isFinite(progress) || progress < 0 || progress > 100) {
-      throw new Error('Job progress must be between 0 and 100.');
+    if (
+      !Number.isFinite(progress) ||
+      progress < 0 ||
+      progress > 100
+    ) {
+      throw new Error('Progress must be between 0 and 100.');
     }
 
     fields.Progress = progress;
   }
 
-  if (updates.providerTaskId != null) {
-    fields.ProviderTaskId = String(updates.providerTaskId);
+  if (updates.provider !== undefined) {
+    fields.Provider = updates.provider || '';
   }
 
-  if (updates.provider != null) {
-    fields.Provider = String(updates.provider);
+  if (updates.providerTaskId !== undefined) {
+    fields.ProviderTaskId = updates.providerTaskId || '';
   }
 
-  if (updates.model != null) {
-    fields.Model = String(updates.model);
+  if (updates.model !== undefined) {
+    fields.Model = updates.model || '';
   }
 
-  if (updates.error != null) {
-    fields.Error = String(updates.error).slice(0, 5000);
+  if (updates.error !== undefined) {
+    fields.Error = updates.error || '';
   }
 
-  if (updates.storageKey != null) {
-    fields.StorageKey = String(updates.storageKey);
+  if (updates.storageKey !== undefined) {
+    fields.StorageKey = updates.storageKey || '';
   }
 
-  if (updates.output != null) {
+  if (updates.output !== undefined) {
     fields.OutputPayload = JSON.stringify(updates.output);
   }
 
-  if (updates.workerStartedAt) {
+  if (updates.workerStartedAt !== undefined) {
     fields.WorkerStartedAt = updates.workerStartedAt;
   }
 
-  if (updates.workerAttempts != null) {
-    const attempts = Number(updates.workerAttempts);
-
-    if (!Number.isInteger(attempts) || attempts < 0) {
-      throw new Error('Invalid worker attempt count.');
-    }
-
-    fields.WorkerAttempts = attempts;
+  if (updates.workerHeartbeatAt !== undefined) {
+    fields.WorkerHeartbeatAt = updates.workerHeartbeatAt;
   }
 
-  if (updates.status === 'Completed' || updates.status === 'Failed') {
-    fields.CompletedAt = new Date().toISOString();
+  if (updates.workerAttempts !== undefined) {
+    fields.WorkerAttempts = Number(updates.workerAttempts);
   }
 
-  if (!Object.keys(fields).length) {
-    throw new Error('No valid job updates were provided.');
+  if (updates.videoUrl !== undefined) {
+    fields.VideoUrl = updates.videoUrl || '';
   }
 
-  const record = await getJobsTable().update(id, fields);
+  if (Object.keys(fields).length === 0) {
+    return getJob(jobId);
+  }
+
+  const record = await table.update(jobId, fields);
 
   return formatJob(record);
 }
 
-async function getQueuedJobs(limit = 20) {
-  const safeLimit = Math.min(
-    100,
-    Math.max(1, Number(limit) || 20)
+// ============================================
+// GET QUEUED JOBS
+// ============================================
+
+async function getQueuedJobs(limit = 10) {
+  const safeLimit = Math.max(
+    1,
+    Math.min(Number(limit) || 10, 100)
   );
 
   const records = await getJobsTable().select({
     filterByFormula: "{Status}='Queued'",
-    sort: [{ field: 'CreatedAt', direction: 'asc' }],
+    sort: [
+      {
+        field: 'CreatedAt',
+        direction: 'asc'
+      }
+    ],
     maxRecords: safeLimit
-  }).firstPage();
+  }).all();
 
   return records.map(formatJob);
 }
 
+// ============================================
+// INCREMENT ATTEMPT AND CLAIM JOB
+// ============================================
+
 async function incrementAttempt(jobId) {
   const job = await getJob(jobId);
 
-  if (job.attempts >= MAX_ATTEMPTS) {
-    const error = new Error('This job has reached its maximum retry count.');
-    error.statusCode = 409;
-    throw error;
+  if (!job) {
+    throw new Error('Job not found.');
   }
 
+  if (job.status !== 'Queued') {
+    throw new Error(
+      `Cannot claim job with status ${job.status}.`
+    );
+  }
+
+  if (job.attempts >= MAX_ATTEMPTS) {
+    throw new Error('Maximum job attempts reached.');
+  }
+
+  const now = new Date().toISOString();
+
   return updateJob(jobId, {
+    status: 'Processing',
+    progress: Math.max(job.progress, 1),
     workerAttempts: job.attempts + 1,
-    workerStartedAt: new Date().toISOString(),
-    status: 'Processing'
+    workerStartedAt: now,
+    workerHeartbeatAt: now,
+    error: ''
   });
 }
+
+// ============================================
+// RETRY JOB
+// ============================================
 
 async function retryJob(jobId) {
   const job = await getJob(jobId);
 
   if (!job) {
-    const error = new Error('Generation job was not found.');
-    error.statusCode = 404;
-    throw error;
+    throw new Error('Job not found.');
   }
 
   if (job.status !== 'Failed') {
-    const error = new Error('Only failed jobs can be retried.');
-    error.statusCode = 409;
-    throw error;
+    throw new Error(
+      'Only failed jobs can be retried.'
+    );
   }
 
   if (job.attempts >= MAX_ATTEMPTS) {
-    const error = new Error('This job has reached its maximum retry count.');
-    error.statusCode = 409;
-    throw error;
+    throw new Error('Maximum job attempts reached.');
   }
 
   return updateJob(jobId, {
     status: 'Queued',
     progress: 0,
-    error: ''
+    error: '',
+    providerTaskId: ''
   });
 }
+
+// ============================================
+// CANCEL JOB
+// ============================================
 
 async function cancelJob(jobId, userId) {
   const job = await getJob(jobId);
 
-  if (!job || job.userId !== String(userId)) {
-    const error = new Error('Generation job was not found.');
-    error.statusCode = 404;
+  if (!job) {
+    throw new Error('Job not found.');
+  }
+
+  if (job.userId !== userId) {
+    const error = new Error(
+      'You do not have permission to cancel this job.'
+    );
+
+    error.statusCode = 403;
     throw error;
   }
 
-  if (!['Queued', 'Processing'].includes(job.status)) {
-    const error = new Error('This job can no longer be cancelled.');
-    error.statusCode = 409;
-    throw error;
+  if (
+    job.status === 'Completed' ||
+    job.status === 'Failed' ||
+    job.status === 'Cancelled'
+  ) {
+    throw new Error(
+      `Cannot cancel a job with status ${job.status}.`
+    );
   }
 
   return updateJob(jobId, {
-    status: 'Cancelled'
+    status: 'Cancelled',
+    error: 'Cancelled by user.'
   });
 }
 
+// ============================================
+// EXPORTS
+// ============================================
+
 module.exports = {
   MAX_ATTEMPTS,
+  ALLOWED_JOB_TYPES,
+  ALLOWED_STATUSES,
   createJob,
   getJob,
   updateJob,
   getQueuedJobs,
   incrementAttempt,
   retryJob,
-  cancelJob
+  cancelJob,
+  formatJob
 };
