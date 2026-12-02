@@ -79,6 +79,10 @@ Large video, audio and image files must be stored separately.
 - CompletedAt — Date with time
 - VideoUrl — URL
 - StorageKey — Single line text
+-JobType Single line text
+-InputPayload Long text
+-OutputPayload Long text
+-IdempotencyKey Single line text
 
 ## 7. GeneratedAssets
 
