@@ -9,67 +9,93 @@ const {
   runWorkerCycle
 } = require('../../src/workers/workerScheduler');
 
+// ============================================
+// RESPONSE HELPER
+// ============================================
+
+function response(statusCode, data) {
+  return {
+    statusCode,
+    headers: {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store'
+    },
+    body: JSON.stringify(data)
+  };
+}
+
+// ============================================
+// BACKGROUND WORKER HANDLER
+// ============================================
+
 exports.handler = async function (event) {
-  // Only accept POST requests.
+  // Only POST requests are accepted.
   if (event.httpMethod !== 'POST') {
-    return {
-      statusCode: 405,
-      headers: {
-        'Content-Type': 'application/json',
-        'Allow': 'POST'
-      },
-      body: JSON.stringify({
-        success: false,
-        message: 'Method not allowed.'
-      })
-    };
+    return response(405, {
+      success: false,
+      message: 'Method not allowed.'
+    });
   }
 
+  // ========================================
+  // AUTHENTICATION
+  // ========================================
+
   try {
-    // Protect the worker endpoint.
-    requireWorkerSecret(event);
+    await requireWorkerSecret(event);
 
-    console.log('[NetlifyWorker] Worker cycle requested.');
+  } catch (error) {
+    console.error(
+      '[BackgroundWorker] Authentication failed:',
+      error.message
+    );
 
-    // Process one queued job and check active renders.
+    return response(
+      error.statusCode || 401,
+      {
+        success: false,
+        message: error.message || 'Unauthorized.'
+      }
+    );
+  }
+
+  // ========================================
+  // RUN WORKER CYCLE
+  // ========================================
+
+  try {
+    console.log(
+      '[BackgroundWorker] Starting worker cycle.'
+    );
+
     const result = await runWorkerCycle({
       monitorLimit: 5
     });
 
-    console.log('[NetlifyWorker] Worker cycle finished.', {
-      success: result.success,
-      queuedJobProcessed: result.queuedJob?.processed || false,
-      renderChecks: result.renderChecks?.length || 0,
-      errors: result.errors?.length || 0
-    });
+    console.log(
+      '[BackgroundWorker] Worker cycle finished:',
+      JSON.stringify(result)
+    );
 
-    return {
-      statusCode: 200,
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        success: result.success,
-        message: 'Worker cycle completed.',
-        result
-      })
-    };
+    // Netlify background functions use HTTP 202.
+    return response(202, {
+      success: true,
+      message: 'Worker cycle accepted.',
+      result
+    });
 
   } catch (error) {
     console.error(
-      '[NetlifyWorker] Worker invocation failed:',
+      '[BackgroundWorker] Worker cycle failed:',
       error
     );
 
-    return {
-      statusCode: error.statusCode || 500,
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
+    return response(
+      error.statusCode || 500,
+      {
         success: false,
-        message: error.message || 'Worker failed.'
-      })
-    };
+        message: 'The background worker encountered an error.'
+      }
+    );
   }
 };
