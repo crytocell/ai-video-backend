@@ -14,9 +14,11 @@ const {
 // ============================================
 
 function normalizeStatus(status) {
-  return String(status || '')
-    .trim()
-    .toLowerCase();
+  return String(status || '').trim().toLowerCase();
+}
+
+function normalizeJobType(type) {
+  return String(type || '').trim().toLowerCase();
 }
 
 function getProgress(value) {
@@ -45,47 +47,8 @@ function getOutputBuffer(download) {
   return null;
 }
 
-// ============================================
-// COMPLETE JOB USING AN EXISTING STORAGE KEY
-// ============================================
-
-async function completeFromExistingStorage(job) {
-  if (!job.storageKey) {
-    return null;
-  }
-
-  const existing = await mediaService.retrieveMedia({
-    userId: job.userId,
-    key: job.storageKey
-  });
-
-  if (!existing?.buffer) {
-    return null;
-  }
-
-  const output = {
-    success: true,
-    storageKey: job.storageKey,
-    contentType:
-      existing.metadata?.contentType || 'video/mp4',
-    fileSize: existing.buffer.length,
-    recovered: true
-  };
-
-  await jobQueue.updateJob(job.id, {
-    status: 'Completed',
-    progress: 100,
-    storageKey: job.storageKey,
-    output
-  });
-
-  return {
-    success: true,
-    jobId: job.id,
-    status: 'Completed',
-    storageKey: job.storageKey,
-    recovered: true
-  };
+function getRenderStorageKey(job) {
+  return `${job.userId}/videos/render-${job.id}.mp4`;
 }
 
 // ============================================
@@ -103,7 +66,7 @@ async function monitorRenderJob(jobId) {
     throw new Error(`Render job ${jobId} was not found.`);
   }
 
-  if (job.jobType !== 'render') {
+  if (normalizeJobType(job.jobType) !== 'render') {
     throw new Error('The supplied job is not a render job.');
   }
 
@@ -125,7 +88,7 @@ async function monitorRenderJob(jobId) {
       success: false,
       jobId,
       status: job.status,
-      message: 'This render job is no longer active.'
+      message: 'Render job is no longer active.'
     };
   }
 
@@ -133,25 +96,6 @@ async function monitorRenderJob(jobId) {
     throw new Error(
       'Render job has no external provider task ID.'
     );
-  }
-
-  // ========================================
-  // RECOVER PREVIOUSLY SAVED OUTPUT
-  // ========================================
-
-  if (job.storageKey) {
-    try {
-      const recovered = await completeFromExistingStorage(job);
-
-      if (recovered) {
-        return recovered;
-      }
-    } catch (error) {
-      console.warn(
-        `[RenderMonitor] Existing output could not be recovered for ${jobId}:`,
-        error.message
-      );
-    }
   }
 
   // ========================================
@@ -165,7 +109,7 @@ async function monitorRenderJob(jobId) {
   if (!statusResult || statusResult.success === false) {
     throw new Error(
       statusResult?.error ||
-      'Unable to retrieve external render status.'
+      'Unable to retrieve render status.'
     );
   }
 
@@ -178,23 +122,21 @@ async function monitorRenderJob(jobId) {
   if (
     ['queued', 'pending', 'processing', 'running'].includes(status)
   ) {
-    const progress = getProgress(statusResult.progress);
-
     await jobQueue.updateJob(jobId, {
       status: 'Processing',
-      progress
+      progress: getProgress(statusResult.progress)
     });
 
     return {
       success: true,
       jobId,
       status: 'Processing',
-      progress
+      progress: getProgress(statusResult.progress)
     };
   }
 
   // ========================================
-  // EXTERNAL RENDER FAILED
+  // RENDER FAILED
   // ========================================
 
   if (
@@ -218,7 +160,7 @@ async function monitorRenderJob(jobId) {
   }
 
   // ========================================
-  // UNKNOWN STATUS
+  // VALIDATE COMPLETION STATUS
   // ========================================
 
   if (
@@ -233,51 +175,78 @@ async function monitorRenderJob(jobId) {
   }
 
   // ========================================
-  // DOWNLOAD COMPLETED MP4
+  // DETERMINISTIC STORAGE KEY
   // ========================================
 
-  const downloaded = await downloadRenderOutput(
-    job.providerTaskId
-  );
+  const storageKey = getRenderStorageKey(job);
 
-  const videoBuffer = getOutputBuffer(downloaded);
+  // If the previous invocation saved the video but failed
+  // before updating Airtable, reuse that saved video.
+  let saved;
 
-  if (!videoBuffer || videoBuffer.length === 0) {
-    throw new Error(
-      'The render worker returned an empty or invalid video.'
-    );
+  try {
+    saved = await mediaService.saveMedia({
+      userId: job.userId,
+      projectId: job.projectId,
+      category: 'videos',
+      fileName: `render-${job.id}.mp4`,
+      contentType: 'video/mp4',
+      storageKey,
+      buffer: Buffer.alloc(0)
+    });
+  } catch (error) {
+    // An empty buffer is deliberately rejected by saveMedia.
+    // Continue to download the real render output.
+    if (
+      !String(error.message || '').includes('empty')
+    ) {
+      throw error;
+    }
   }
 
-  const contentType =
-    downloaded?.contentType || 'video/mp4';
+  // ========================================
+  // DOWNLOAD AND SAVE IF NOT ALREADY STORED
+  // ========================================
 
-  if (contentType !== 'video/mp4') {
-    throw new Error(
-      `Unexpected render content type: ${contentType}`
+  if (!saved?.success) {
+    const downloaded = await downloadRenderOutput(
+      job.providerTaskId
     );
+
+    const videoBuffer = getOutputBuffer(downloaded);
+
+    if (!videoBuffer || videoBuffer.length === 0) {
+      throw new Error(
+        'Render worker returned an empty or invalid video.'
+      );
+    }
+
+    const contentType =
+      downloaded?.contentType || 'video/mp4';
+
+    if (contentType !== 'video/mp4') {
+      throw new Error(
+        `Unexpected render content type: ${contentType}`
+      );
+    }
+
+    saved = await mediaService.saveMedia({
+      userId: job.userId,
+      projectId: job.projectId,
+      category: 'videos',
+      fileName: `render-${job.id}.mp4`,
+      contentType: 'video/mp4',
+      storageKey,
+      buffer: videoBuffer
+    });
   }
-
-  // ========================================
-  // SAVE VIDEO
-  // ========================================
-
-  const saved = await mediaService.saveMedia({
-    userId: job.userId,
-    projectId: job.projectId,
-    category: 'videos',
-    fileName: `render-${job.id}.mp4`,
-    contentType: 'video/mp4',
-    buffer: videoBuffer
-  });
 
   if (!saved?.success || !saved.key) {
-    throw new Error(
-      'The completed video could not be saved.'
-    );
+    throw new Error('Unable to save the completed video.');
   }
 
   // ========================================
-  // UPDATE AIRTABLE JOB
+  // COMPLETE AIRTABLE JOB
   // ========================================
 
   const output = {
@@ -285,7 +254,7 @@ async function monitorRenderJob(jobId) {
     providerTaskId: job.providerTaskId,
     storageKey: saved.key,
     contentType: 'video/mp4',
-    fileSize: saved.size || videoBuffer.length,
+    fileSize: saved.size || null,
     completedAt: new Date().toISOString()
   };
 
