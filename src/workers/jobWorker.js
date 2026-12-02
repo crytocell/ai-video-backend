@@ -6,7 +6,9 @@ const mediaService = require('../services/mediaService');
 const lipSync = require('../services/lipSync');
 const videoRendering = require('../services/videoRendering');
 
-const { processVideoJob } = require('./videoJobProcessor');
+const {
+  processVideoJob
+} = require('../services/videoGeneration');
 const { processVoiceJob } = require('./voiceJobProcessor');
 
 const { withLock } = require('../services/workerLock');
