@@ -6,190 +6,265 @@ const mediaService = require('../services/mediaService');
 const lipSync = require('../services/lipSync');
 const videoRendering = require('../services/videoRendering');
 
-const { processVideoJob } = require('../services/videoGeneration');
+const { processVideoJob } = require('./videoJobProcessor');
 const { processVoiceJob } = require('./voiceJobProcessor');
 
-const TERMINAL_STATUSES = [
-  'Completed',
-  'Failed',
-  'Cancelled'
-];
+const { withLock } = require('../services/workerLock');
 
-function parsePayload(payload) {
-  if (!payload) return {};
+function getPayload(job) {
+  if (!job.payload) return {};
 
-  if (typeof payload === 'object') return payload;
-
-  try {
-    return JSON.parse(payload);
-  } catch {
-    throw new Error('The job contains invalid JSON input.');
+  if (typeof job.payload === 'string') {
+    try {
+      return JSON.parse(job.payload);
+    } catch (error) {
+      throw new Error('Job payload contains invalid JSON.');
+    }
   }
+
+  return job.payload;
 }
 
-function getJobType(job) {
-  return String(job.jobType || '').toLowerCase();
-}
+// ============================================
+// PROCESS A JOB AFTER LOCK ACQUISITION
+// ============================================
 
-async function getLatestJob(jobId) {
-  return jobQueue.getJob(jobId);
-}
+async function processJobLocked(jobId) {
+  const job = await jobQueue.getJob(jobId);
 
-async function markJobFailed(jobId, error) {
-  const message =
-    error?.message || 'The background job failed unexpectedly.';
+  if (!job) {
+    return {
+      success: false,
+      processed: false,
+      message: 'Job not found.'
+    };
+  }
+
+  if (job.status !== 'Queued') {
+    return {
+      success: true,
+      processed: false,
+      message: `Job is currently ${job.status}.`
+    };
+  }
 
   try {
-    await jobQueue.updateJob(jobId, {
-      status: 'Failed',
-      error: message
-    });
-  } catch (updateError) {
+    await jobQueue.incrementAttempt(jobId);
+
+    const payload = getPayload(job);
+
+    // ========================================
+    // VIDEO GENERATION
+    // ========================================
+
+    if (job.jobType === 'video') {
+      const result = await processVideoJob(jobId);
+
+      return {
+        success: true,
+        processed: true,
+        jobId,
+        type: 'video',
+        result
+      };
+    }
+
+    // ========================================
+    // VOICE GENERATION
+    // ========================================
+
+    if (job.jobType === 'voice') {
+      const result = await processVoiceJob({
+        userId: job.userId,
+        inputPayload: payload
+      });
+
+      if (!result || result.success === false) {
+        throw new Error(
+          result?.error || 'Voice generation failed.'
+        );
+      }
+
+      await jobQueue.updateJob(jobId, {
+        status: 'Completed',
+        progress: 100,
+        output: result
+      });
+
+      return {
+        success: true,
+        processed: true,
+        jobId,
+        type: 'voice',
+        result
+      };
+    }
+
+    // ========================================
+    // LIP-SYNC
+    // ========================================
+
+    if (job.jobType === 'lipsync') {
+      const {
+        audioStorageKey,
+        videoStorageKey,
+        characterId,
+        enhanceFace
+      } = payload;
+
+      if (!audioStorageKey || !videoStorageKey) {
+        throw new Error(
+          'Audio and video storage keys are required.'
+        );
+      }
+
+      const audio = await mediaService.retrieveMedia({
+        userId: job.userId,
+        key: audioStorageKey
+      });
+
+      const video = await mediaService.retrieveMedia({
+        userId: job.userId,
+        key: videoStorageKey
+      });
+
+      if (!audio?.buffer || !video?.buffer) {
+        throw new Error(
+          'Unable to retrieve audio or video for lip-sync.'
+        );
+      }
+
+      const result = await lipSync.synchronizeDialogue({
+        audio: {
+          buffer: audio.buffer,
+          contentType: audio.metadata?.contentType || 'audio/wav'
+        },
+        video: {
+          buffer: video.buffer,
+          contentType: video.metadata?.contentType || 'video/mp4'
+        },
+        characterId,
+        enhanceFace: Boolean(enhanceFace)
+      });
+
+      if (!result?.success || !Buffer.isBuffer(result.video)) {
+        throw new Error(
+          result?.error || 'Lip-sync processing failed.'
+        );
+      }
+
+      const saved = await mediaService.saveMedia({
+        userId: job.userId,
+        projectId: job.projectId,
+        category: 'videos',
+        fileName: `lipsync-${jobId}.mp4`,
+        contentType: result.contentType || 'video/mp4',
+        buffer: result.video
+      });
+
+      if (!saved?.success || !saved.key) {
+        throw new Error('Unable to save the lip-sync video.');
+      }
+
+      const output = {
+        success: true,
+        provider: result.provider || null,
+        storageKey: saved.key,
+        contentType: result.contentType || 'video/mp4',
+        fileSize: result.video.length
+      };
+
+      await jobQueue.updateJob(jobId, {
+        status: 'Completed',
+        progress: 100,
+        storageKey: saved.key,
+        output
+      });
+
+      return {
+        success: true,
+        processed: true,
+        jobId,
+        type: 'lipsync',
+        output
+      };
+    }
+
+    // ========================================
+    // FINAL VIDEO RENDER
+    // ========================================
+
+    if (job.jobType === 'render') {
+      const result = await videoRendering.createRenderJob({
+        ...payload,
+        userId: job.userId,
+        projectId: job.projectId
+      });
+
+      if (!result?.success || !result.taskId) {
+        throw new Error(
+          result?.error || 'Unable to start video rendering.'
+        );
+      }
+
+      await jobQueue.updateJob(jobId, {
+        status: 'Processing',
+        progress: 5,
+        providerTaskId: result.taskId
+      });
+
+      return {
+        success: true,
+        processed: true,
+        jobId,
+        type: 'render',
+        taskId: result.taskId
+      };
+    }
+
+    // ========================================
+    // SCRIPT GENERATION
+    // ========================================
+
+    if (job.jobType === 'script') {
+      throw new Error(
+        'Script generation worker is not connected yet.'
+      );
+    }
+
+    throw new Error(
+      `Unsupported job type: ${job.jobType}`
+    );
+
+  } catch (error) {
     console.error(
-      '[JobWorker] Could not update failed job:',
+      `[JobWorker] Job ${jobId} failed:`,
+      error
+    );
+
+    try {
+      await jobQueue.updateJob(jobId, {
+        status: 'Failed',
+        error: error.message || 'Job processing failed.'
+      });
+    } catch (updateError) {
+      console.error(
+        `[JobWorker] Could not update failed job ${jobId}:`,
+        updateError
+      );
+    }
+
+    return {
+      success: false,
+      processed: true,
       jobId,
-      updateError.message
-    );
+      error: error.message || 'Job processing failed.'
+    };
   }
-
-  return {
-    success: false,
-    jobId,
-    error: message
-  };
-}
-
-function getMediaBuffer(media, label) {
-  const buffer = Buffer.isBuffer(media)
-    ? media
-    : media?.buffer;
-
-  if (!Buffer.isBuffer(buffer) || !buffer.length) {
-    throw new Error(`${label} could not be retrieved from media storage.`);
-  }
-
-  return buffer;
-}
-
-function getMediaContentType(media, fallback) {
-  return media?.metadata?.contentType ||
-    media?.contentType ||
-    fallback;
 }
 
 // ============================================
-// LIP-SYNC PROCESSOR
-// ============================================
-
-async function processLipSync(job, payload) {
-  const {
-    audioStorageKey,
-    videoStorageKey,
-    audioContentType,
-    videoContentType,
-    characterId,
-    enhanceFace
-  } = payload;
-
-  if (!audioStorageKey || !videoStorageKey || !characterId) {
-    throw new Error(
-      'Lip-sync requires audioStorageKey, videoStorageKey and characterId.'
-    );
-  }
-
-  const [audioMedia, videoMedia] = await Promise.all([
-    mediaService.retrieveMedia({
-      userId: job.userId,
-      key: audioStorageKey
-    }),
-    mediaService.retrieveMedia({
-      userId: job.userId,
-      key: videoStorageKey
-    })
-  ]);
-
-  const audioBuffer = getMediaBuffer(audioMedia, 'Audio');
-  const videoBuffer = getMediaBuffer(videoMedia, 'Video');
-
-  const audioType = getMediaContentType(
-    audioMedia,
-    audioContentType || 'audio/wav'
-  );
-
-  const videoType = getMediaContentType(
-    videoMedia,
-    videoContentType || 'video/mp4'
-  );
-
-  const result = await lipSync.synchronizeDialogue({
-    audio: {
-      buffer: audioBuffer,
-      contentType: audioType
-    },
-    video: {
-      buffer: videoBuffer,
-      contentType: videoType
-    },
-    characterId,
-    enhanceFace: enhanceFace !== false
-  });
-
-  if (!result?.success || !Buffer.isBuffer(result.video)) {
-    throw new Error('Lip-sync provider did not return a valid video.');
-  }
-
-  const saved = await mediaService.saveMedia({
-    userId: job.userId,
-    projectId: job.projectId,
-    category: 'videos',
-    fileName: `${job.id}-lipsync.mp4`,
-    contentType: result.contentType || 'video/mp4',
-    buffer: result.video
-  });
-
-  if (!saved?.key) {
-    throw new Error('Lip-synced video could not be saved.');
-  }
-
-  return {
-    storageKey: saved.key,
-    provider: result.provider || 'lipsync-worker',
-    contentType: result.contentType || 'video/mp4',
-    fileSize: result.video.length,
-    characterId
-  };
-}
-
-// ============================================
-// FINAL RENDER SUBMISSION
-// ============================================
-
-async function processRender(job, payload) {
-  const result = await videoRendering.createRenderJob({
-    ...payload,
-    userId: job.userId,
-    projectId: job.projectId
-  });
-
-  if (!result?.success || !result.taskId) {
-    throw new Error(
-      'Render worker did not return a valid render task.'
-    );
-  }
-
-  return {
-    externalTaskId: result.taskId,
-    provider: 'render-worker',
-    status: 'Processing',
-    projectId: result.projectId || job.projectId,
-    totalDuration: result.totalDuration,
-    format: result.format,
-    aspectRatio: result.aspectRatio
-  };
-}
-
-// ============================================
-// PROCESS ONE JOB
+// PROCESS JOB WITH A DEDICATED LOCK
 // ============================================
 
 async function processJob(jobId) {
@@ -197,164 +272,31 @@ async function processJob(jobId) {
     throw new Error('A job ID is required.');
   }
 
-  try {
-    const job = await jobQueue.getJob(jobId);
+  const locked = await withLock(
+    `job-${jobId}`,
+    async ({ isLockLost }) => {
+      const result = await processJobLocked(jobId);
 
-    if (!job) {
-      throw new Error('Job was not found.');
-    }
-
-    if (TERMINAL_STATUSES.includes(job.status)) {
-      return {
-        success: job.status === 'Completed',
-        skipped: true,
-        job
-      };
-    }
-
-    if (job.status === 'Processing') {
-      return {
-        success: false,
-        skipped: true,
-        message: 'This job is already Processing.',
-        job
-      };
-    }
-
-    if (job.status !== 'Queued') {
-      return {
-        success: false,
-        skipped: true,
-        message: `Cannot process job with status ${job.status}.`,
-        job
-      };
-    }
-
-    await jobQueue.incrementAttempt(jobId);
-
-    const payload = parsePayload(job.payload);
-    const type = getJobType(job);
-
-    console.log(`[JobWorker] Starting ${type}: ${jobId}`);
-
-    // VIDEO GENERATION
-    if (type === 'video') {
-      await processVideoJob(jobId);
-
-      const latest = await getLatestJob(jobId);
-
-      return {
-        success: latest?.status === 'Completed',
-        job: latest
-      };
-    }
-
-    // VOICE GENERATION
-    if (type === 'voice') {
-      const result = await processVoiceJob({
-        userId: job.userId,
-        inputPayload: payload
-      });
-
-      if (!result?.success) {
-        throw new Error(
-          result?.error || 'Voice generation failed.'
+      if (isLockLost()) {
+        console.error(
+          `[JobWorker] Lock ownership was lost while processing ${jobId}.`
         );
       }
 
-      const assets = result.audioAssets || [];
-
-      if (!assets.length) {
-        throw new Error('Voice generation returned no audio assets.');
-      }
-
-      await jobQueue.updateJob(jobId, {
-        status: 'Completed',
-        progress: 100,
-        storageKey: assets[0].storageKey || '',
-        output: result,
-        error: ''
-      });
-
-      return {
-        success: true,
-        job: await getLatestJob(jobId),
-        result
-      };
+      return result;
     }
+  );
 
-    // LIP-SYNC
-    if (type === 'lipsync') {
-      const result = await processLipSync(job, payload);
-
-      await jobQueue.updateJob(jobId, {
-        status: 'Completed',
-        progress: 100,
-        storageKey: result.storageKey,
-        provider: result.provider,
-        output: result,
-        error: ''
-      });
-
-      return {
-        success: true,
-        job: await getLatestJob(jobId),
-        result
-      };
-    }
-
-    // FINAL VIDEO RENDER
-    if (type === 'render') {
-      const result = await processRender(job, payload);
-
-      // This is intentionally NOT Completed.
-      // The external render worker must finish first.
-      await jobQueue.updateJob(jobId, {
-        status: 'Processing',
-        provider: result.provider,
-        providerTaskId: result.externalTaskId,
-        progress: 5,
-        output: result,
-        error: ''
-      });
-
-      return {
-        success: true,
-        submitted: true,
-        job: await getLatestJob(jobId),
-        result
-      };
-    }
-
-    // SCRIPT GENERATION
-    if (type === 'script') {
-      throw new Error(
-        'Script-generation processor has not yet been connected.'
-      );
-    }
-
-    throw new Error(`Unsupported job type: ${type}`);
-
-  } catch (error) {
-    console.error(
-      `[JobWorker] Job failed: ${jobId}`,
-      error
-    );
-
-    const latest = await getLatestJob(jobId).catch(() => null);
-
-    if (
-      latest &&
-      TERMINAL_STATUSES.includes(latest.status)
-    ) {
-      return {
-        success: latest.status === 'Completed',
-        job: latest
-      };
-    }
-
-    return markJobFailed(jobId, error);
+  if (!locked.acquired) {
+    return {
+      success: true,
+      processed: false,
+      jobId,
+      message: 'Job is already being processed by another worker.'
+    };
   }
+
+  return locked.result;
 }
 
 // ============================================
@@ -364,20 +306,24 @@ async function processJob(jobId) {
 async function processNextJob() {
   const jobs = await jobQueue.getQueuedJobs(1);
 
-  if (!Array.isArray(jobs) || !jobs.length) {
+  if (!jobs || jobs.length === 0) {
     return {
       success: true,
       processed: false,
-      message: 'No queued jobs are available.'
+      message: 'No queued jobs.'
     };
   }
 
-  return processJob(jobs[0].id);
+  const job = jobs[0];
+
+  return processJob(job.id);
 }
+
+// ============================================
+// EXPORTS
+// ============================================
 
 module.exports = {
   processJob,
-  processNextJob,
-  processLipSync,
-  processRender
+  processNextJob
 };
