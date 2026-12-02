@@ -2,54 +2,35 @@
 'use strict';
 
 const { getTable } = require('../config/database');
+const { processNextJob } = require('./jobWorker');
+const { monitorRenderJob } = require('./renderStatusMonitor');
+const { withLock } = require('../services/workerLock');
 
-const {
-  processNextJob
-} = require('./jobWorker');
+async function getProcessingRenderJobs(limit = 5) {
+  const table = getTable('GENERATION_JOBS');
 
-const {
-  monitorRenderJob
-} = require('./renderStatusMonitor');
-
-const MAX_RENDER_CHECKS = 5;
-
-// ============================================
-// FIND RENDERS WAITING FOR COMPLETION
-// ============================================
-
-async function getProcessingRenderJobs(limit = MAX_RENDER_CHECKS) {
-  const safeLimit = Math.max(
-    1,
-    Math.min(Number(limit) || MAX_RENDER_CHECKS, 20)
-  );
-
-  const records = await getTable('GENERATION_JOBS')
-    .select({
-      filterByFormula:
-        "AND({Status}='Processing',{JobType}='render',{ProviderTaskId}!='')",
-      sort: [
-        {
-          field: 'CreatedAt',
-          direction: 'asc'
-        }
-      ],
-      maxRecords: safeLimit
-    })
-    .firstPage();
+  const records = await table.select({
+    filterByFormula:
+      "AND({Status}='Processing',{JobType}='render',{ProviderTaskId}!='')",
+    sort: [
+      {
+        field: 'CreatedAt',
+        direction: 'asc'
+      }
+    ],
+    maxRecords: limit
+  }).all();
 
   return records.map(record => ({
     id: record.id,
+    userId: record.fields.UserId,
+    projectId: record.fields.ProjectId,
     providerTaskId: record.fields.ProviderTaskId
   }));
 }
 
-// ============================================
-// MONITOR ACTIVE RENDERS
-// ============================================
-
-async function monitorActiveRenders(limit = MAX_RENDER_CHECKS) {
+async function monitorActiveRenders(limit = 5) {
   const jobs = await getProcessingRenderJobs(limit);
-
   const results = [];
 
   for (const job of jobs) {
@@ -58,23 +39,18 @@ async function monitorActiveRenders(limit = MAX_RENDER_CHECKS) {
 
       results.push({
         jobId: job.id,
-        success: result.success,
-        finished: result.finished || false,
-        transferPending: result.transferPending || false,
-        progress: result.progress ?? null,
-        error: result.error || null
+        success: result?.success !== false,
+        result
       });
     } catch (error) {
       console.error(
-        `[WorkerScheduler] Render monitoring failed: ${job.id}`,
-        error.message
+        `[WorkerScheduler] Render monitoring failed for ${job.id}:`,
+        error
       );
 
-      // Keep the job Processing so a later cycle can retry.
       results.push({
         jobId: job.id,
         success: false,
-        finished: false,
         error: error.message
       });
     }
@@ -84,73 +60,73 @@ async function monitorActiveRenders(limit = MAX_RENDER_CHECKS) {
 }
 
 // ============================================
-// RUN ONE WORKER CYCLE
+// RUN ONE SCHEDULED WORKER CYCLE
 // ============================================
 
 async function runWorkerCycle(options = {}) {
   const monitorLimit = Math.max(
     1,
-    Math.min(
-      Number(options.monitorLimit) || MAX_RENDER_CHECKS,
-      20
-    )
+    Math.min(Number(options.monitorLimit) || 5, 10)
   );
 
-  console.log('[WorkerScheduler] Starting worker cycle.');
+  const locked = await withLock(
+    'global-worker-scheduler',
+    async () => {
+      let queuedJob;
+      const errors = [];
 
-  const summary = {
-    success: true,
-    startedAt: new Date().toISOString(),
-    queuedJob: null,
-    renderChecks: [],
-    errors: []
-  };
+      try {
+        queuedJob = await processNextJob();
+      } catch (error) {
+        console.error(
+          '[WorkerScheduler] Queue processing failed:',
+          error
+        );
 
-  // Process at most one new job per invocation.
-  try {
-    summary.queuedJob = await processNextJob();
-  } catch (error) {
-    console.error(
-      '[WorkerScheduler] Queue processing failed:',
-      error.message
-    );
+        errors.push({
+          task: 'queue',
+          error: error.message
+        });
+      }
 
-    summary.errors.push({
-      stage: 'queue',
-      message: error.message
-    });
+      let renderChecks = [];
 
-    summary.success = false;
+      try {
+        renderChecks = await monitorActiveRenders(monitorLimit);
+      } catch (error) {
+        console.error(
+          '[WorkerScheduler] Render monitoring cycle failed:',
+          error
+        );
+
+        errors.push({
+          task: 'render-monitor',
+          error: error.message
+        });
+      }
+
+      return {
+        success: errors.length === 0,
+        queuedJob,
+        renderChecks,
+        errors
+      };
+    }
+  );
+
+  if (!locked.acquired) {
+    return {
+      success: true,
+      skipped: true,
+      message: 'Another worker cycle is already running.'
+    };
   }
 
-  // Check renders already waiting for completion.
-  try {
-    summary.renderChecks = await monitorActiveRenders(
-      monitorLimit
-    );
-  } catch (error) {
-    console.error(
-      '[WorkerScheduler] Render monitoring cycle failed:',
-      error.message
-    );
-
-    summary.errors.push({
-      stage: 'render-monitor',
-      message: error.message
-    });
-
-    summary.success = false;
-  }
-
-  summary.completedAt = new Date().toISOString();
-
-  console.log('[WorkerScheduler] Cycle finished.');
-
-  return summary;
+  return locked.result;
 }
 
 module.exports = {
-  runWorkerCycle,
+  getProcessingRenderJobs,
   monitorActiveRenders,
-  getProcessingRenderJobs
+  runWorkerCycle
 };
