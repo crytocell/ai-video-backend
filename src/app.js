@@ -5,6 +5,7 @@ const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 
 const { checkDatabase } = require('./config/database');
+const authRoutes = require('./routes/authRoutes');
 
 const app = express();
 
@@ -35,6 +36,13 @@ app.use('/api', rateLimit({
   legacyHeaders: false
 }));
 
+app.use('/api/auth', rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false
+}));
+
 app.get('/api/health', (req, res) => {
   res.json({
     success: true,
@@ -61,6 +69,8 @@ app.get('/api/health/database', async (req, res) => {
     });
   }
 });
+
+app.use('/api/auth', authRoutes);
 
 app.use((req, res) => {
   res.status(404).json({
