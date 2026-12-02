@@ -1,4 +1,6 @@
 
+'use strict';
+
 const {
   MAX_FILE_SIZE,
   validateFile,
@@ -7,120 +9,137 @@ const {
   deleteMedia
 } = require('../config/storage');
 
-const ALLOWED_CATEGORIES = [
-  'videos',
-  'images',
-  'audio',
-  'characters',
-  'thumbnails',
-  'exports'
-];
+// ============================================
+// VALIDATION HELPERS
+// ============================================
 
 function validateUserId(userId) {
-  const value = String(userId || '').trim();
-
-  if (!/^[a-zA-Z0-9_-]{1,150}$/.test(value)) {
-    throw new Error('Invalid user ID.');
+  if (
+    !userId ||
+    typeof userId !== 'string' ||
+    !userId.trim()
+  ) {
+    throw new Error('A valid user ID is required.');
   }
-
-  return value;
 }
 
-function validateCategory(category) {
-  if (!ALLOWED_CATEGORIES.includes(category)) {
-    throw new Error('Unsupported media category.');
+function validateStorageKey(userId, key) {
+  validateUserId(userId);
+
+  if (!key || typeof key !== 'string') {
+    throw new Error('A valid storage key is required.');
   }
 
-  return category;
-}
-
-function validateFileName(fileName) {
-  const value = String(fileName || '').trim();
-
-  if (!value || value.length > 180) {
-    throw new Error('Invalid file name.');
-  }
+  const prefix = `${userId}/`;
 
   if (
-    value.includes('/') ||
-    value.includes('\\') ||
-    value.includes('..')
+    !key.startsWith(prefix) ||
+    key.includes('..') ||
+    key.includes('\\')
   ) {
-    throw new Error('File name contains invalid characters.');
-  }
+    const error = new Error(
+      'You do not have permission to access this file.'
+    );
 
-  return value.replace(/[^a-zA-Z0-9._-]/g, '_');
-}
-
-function validateStorageKey(key, userId) {
-  const value = String(key || '').trim();
-
-  if (
-    !value ||
-    value.length > 500 ||
-    value.startsWith('/') ||
-    value.includes('..') ||
-    value.includes('\\') ||
-    value.includes('://')
-  ) {
-    throw new Error('Invalid media storage key.');
-  }
-
-  const expectedPrefix = `${userId}/`;
-
-  if (!value.startsWith(expectedPrefix)) {
-    const error = new Error('You do not have permission to access this media.');
     error.statusCode = 403;
     throw error;
   }
-
-  return value;
 }
 
-async function saveMedia(input) {
-  if (!input || !Buffer.isBuffer(input.buffer)) {
-    throw new Error('A valid media buffer is required.');
+// ============================================
+// SAVE MEDIA
+// ============================================
+
+async function saveMedia(input = {}) {
+  const {
+    userId,
+    projectId,
+    category,
+    fileName,
+    contentType,
+    buffer,
+    storageKey
+  } = input;
+
+  validateUserId(userId);
+
+  if (!category || typeof category !== 'string') {
+    throw new Error('A media category is required.');
   }
 
-  const userId = validateUserId(input.userId);
-  const category = validateCategory(input.category);
-  const fileName = validateFileName(input.fileName);
-  const contentType = String(input.contentType || '').toLowerCase();
-
-  if (input.buffer.length > MAX_FILE_SIZE) {
-    throw new Error('Media exceeds the maximum upload size.');
+  if (!fileName || typeof fileName !== 'string') {
+    throw new Error('A file name is required.');
   }
 
-  validateFile(contentType, input.buffer.length);
+  if (!contentType || typeof contentType !== 'string') {
+    throw new Error('A content type is required.');
+  }
 
-  const result = await uploadMedia({
+  if (!Buffer.isBuffer(buffer)) {
+    throw new Error('Media data must be a Buffer.');
+  }
+
+  if (buffer.length === 0) {
+    throw new Error('Cannot save an empty file.');
+  }
+
+  if (buffer.length > MAX_FILE_SIZE) {
+    throw new Error('Media exceeds the maximum file size.');
+  }
+
+  validateFile({
+    buffer,
+    contentType
+  });
+
+  if (storageKey) {
+    validateStorageKey(userId, storageKey);
+  }
+
+  const uploaded = await uploadMedia({
     userId,
     category,
     fileName,
     contentType,
-    buffer: input.buffer
+    buffer,
+    storageKey,
+    metadata: {
+      projectId: projectId || null
+    }
   });
 
-  if (!result || !result.key) {
+  if (!uploaded || !uploaded.key) {
     throw new Error('Media storage did not return a storage key.');
   }
 
   return {
     success: true,
-    key: result.key,
-    size: result.size,
-    contentType: result.contentType
+    key: uploaded.key,
+    size: uploaded.size || buffer.length,
+    contentType: uploaded.contentType || contentType,
+    existing: Boolean(uploaded.existing)
   };
 }
 
-async function retrieveMedia(input) {
-  const userId = validateUserId(input.userId);
-  const key = validateStorageKey(input.key, userId);
+// ============================================
+// RETRIEVE MEDIA
+// ============================================
 
-  const result = await getMedia(key);
+async function retrieveMedia(input = {}) {
+  const {
+    userId,
+    key,
+    storageKey
+  } = input;
 
-  if (!result) {
-    const error = new Error('Media was not found.');
+  const mediaKey = key || storageKey;
+
+  validateStorageKey(userId, mediaKey);
+
+  const result = await getMedia(mediaKey);
+
+  if (!result || !Buffer.isBuffer(result.buffer)) {
+    const error = new Error('Media file was not found.');
     error.statusCode = 404;
     throw error;
   }
@@ -131,55 +150,79 @@ async function retrieveMedia(input) {
   };
 }
 
-async function removeMedia(input) {
-  const userId = validateUserId(input.userId);
-  const key = validateStorageKey(input.key, userId);
+// ============================================
+// REMOVE MEDIA
+// ============================================
 
-  const existing = await getMedia(key);
+async function removeMedia(input = {}) {
+  const {
+    userId,
+    key,
+    storageKey
+  } = input;
+
+  const mediaKey = key || storageKey;
+
+  validateStorageKey(userId, mediaKey);
+
+  const existing = await getMedia(mediaKey);
 
   if (!existing) {
-    const error = new Error('Media was not found.');
+    const error = new Error('Media file was not found.');
     error.statusCode = 404;
     throw error;
   }
 
-  await deleteMedia(key);
+  await deleteMedia(mediaKey);
 
   return {
     success: true,
-    key
+    key: mediaKey
   };
 }
 
-async function saveGeneratedVideo(input) {
+// ============================================
+// SAVE GENERATED VIDEO
+// ============================================
+
+async function saveGeneratedVideo(input = {}) {
   return saveMedia({
-    userId: input.userId,
+    ...input,
     category: 'videos',
     fileName: input.fileName || 'generated-video.mp4',
-    contentType: input.contentType || 'video/mp4',
-    buffer: input.buffer
+    contentType: input.contentType || 'video/mp4'
   });
 }
 
-async function saveCharacterImage(input) {
+// ============================================
+// SAVE CHARACTER IMAGE
+// ============================================
+
+async function saveCharacterImage(input = {}) {
   return saveMedia({
-    userId: input.userId,
+    ...input,
     category: 'characters',
     fileName: input.fileName || 'character-reference.png',
-    contentType: input.contentType || 'image/png',
-    buffer: input.buffer
+    contentType: input.contentType || 'image/png'
   });
 }
 
-async function saveAudio(input) {
+// ============================================
+// SAVE GENERATED AUDIO
+// ============================================
+
+async function saveAudio(input = {}) {
   return saveMedia({
-    userId: input.userId,
+    ...input,
     category: 'audio',
     fileName: input.fileName || 'generated-audio.wav',
-    contentType: input.contentType || 'audio/wav',
-    buffer: input.buffer
+    contentType: input.contentType || 'audio/wav'
   });
 }
+
+// ============================================
+// EXPORTS
+// ============================================
 
 module.exports = {
   saveMedia,
