@@ -1,4 +1,9 @@
 
+// src/app.js
+
+// Load environment variables before importing database or services.
+require('./config/env');
+
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
@@ -6,124 +11,181 @@ const rateLimit = require('express-rate-limit');
 
 const { checkDatabase } = require('./config/database');
 
+// Routes
 const authRoutes = require('./routes/authRoutes');
+const projectRoutes = require('./routes/projectRoutes');
+const characterRoutes = require('./routes/characterRoutes');
 const videoRoutes = require('./routes/videoRoutes');
+const voiceRoutes = require('./routes/voiceRoutes');
 const gpuRoutes = require('./routes/gpuRoutes');
+const adminRoutes = require('./routes/adminRoutes');
+
+// Middleware
+const { notFound, errorHandler } = require('./middleware/errorHandler');
 
 const app = express();
 
+// Trust Netlify's reverse proxy.
 app.set('trust proxy', 1);
 
-// Security
-app.use(helmet());
+// ==================================
+// SECURITY
+// ==================================
 
+app.use(
+  helmet({
+    crossOriginResourcePolicy: {
+      policy: 'cross-origin'
+    }
+  })
+);
+
+// ==================================
 // CORS
-app.use(cors({
-  origin: process.env.APP_URL || '*',
-  methods: [
-    'GET',
-    'POST',
-    'PUT',
-    'PATCH',
-    'DELETE',
-    'OPTIONS'
-  ],
-  allowedHeaders: [
-    'Content-Type',
-    'Authorization',
-    'X-Requested-With'
-  ]
-}));
+// ==================================
 
-// Request body parsing
-app.use(express.json({
-  limit: '2mb'
-}));
+const allowedOrigins = [
+  process.env.APP_URL,
+  'http://localhost:8888',
+  'http://localhost:3000',
+  'http://127.0.0.1:8888',
+  'http://127.0.0.1:3000'
+].filter(Boolean);
 
-app.use(express.urlencoded({
-  extended: true,
-  limit: '2mb'
-}));
+app.use(
+  cors({
+    origin(origin, callback) {
+      // Allow server-to-server requests and local tools.
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
 
-// General API rate limiting
-app.use('/api', rateLimit({
+      return callback(
+        new Error('Origin is not allowed by CORS')
+      );
+    },
+    methods: [
+      'GET',
+      'POST',
+      'PUT',
+      'PATCH',
+      'DELETE',
+      'OPTIONS'
+    ],
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'X-Requested-With',
+      'X-Worker-Secret'
+    ],
+    credentials: true
+  })
+);
+
+// ==================================
+// REQUEST PARSING
+// ==================================
+
+app.use(
+  express.json({
+    limit: '2mb'
+  })
+);
+
+app.use(
+  express.urlencoded({
+    extended: true,
+    limit: '2mb'
+  })
+);
+
+// ==================================
+// RATE LIMITING
+// ==================================
+
+const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 100,
-  standardHeaders: true,
-  legacyHeaders: false
-}));
-
-// Authentication rate limiting
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 10,
-  standardHeaders: true,
-  legacyHeaders: false
+  limit: 200,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many requests. Please try again later.'
+  }
 });
 
-// Health check
+const authLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 15,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Too many authentication attempts. Try again later.'
+  }
+});
+
+app.use('/api', apiLimiter);
+
+// ==================================
+// BASIC HEALTH ROUTES
+// ==================================
+
+app.get('/', (req, res) => {
+  res.status(200).json({
+    success: true,
+    name: 'Flow AI Studio API',
+    version: '1.0.0',
+    status: 'running'
+  });
+});
+
 app.get('/api/health', (req, res) => {
   res.status(200).json({
     success: true,
-    application: 'Flow AI Studio',
-    status: 'running',
-    version: '1.0.0'
+    service: 'Flow AI Studio',
+    status: 'healthy',
+    timestamp: new Date().toISOString()
   });
 });
 
-// Database health check
-app.get('/api/health/database', async (req, res) => {
+app.get('/api/health/database', async (req, res, next) => {
   try {
-    const result = await checkDatabase();
+    await checkDatabase();
 
     res.status(200).json({
       success: true,
-      database: result
+      database: 'connected'
     });
   } catch (error) {
-    console.error(
-      'Database check failed:',
-      error.message
-    );
-
-    res.status(503).json({
-      success: false,
-      message: 'Database connection failed'
-    });
+    next(error);
   }
 });
 
-// Authentication routes
+// ==================================
+// API ROUTES
+// ==================================
+
 app.use('/api/auth', authLimiter, authRoutes);
 
-// Video generation routes
+app.use('/api/projects', projectRoutes);
+
+app.use('/api/characters', characterRoutes);
+
 app.use('/api/videos', videoRoutes);
 
-// GPU provider management routes
+app.use('/api/voices', voiceRoutes);
+
 app.use('/api/gpu', gpuRoutes);
 
-// 404 handler
-app.use((req, res) => {
-  res.status(404).json({
-    success: false,
-    message: 'API endpoint not found'
-  });
-});
+app.use('/api/admin', adminRoutes);
 
-// Global error handler
-app.use((error, req, res, next) => {
-  console.error('API error:', error.message);
+// ==================================
+// ERROR HANDLING
+// ==================================
 
-  if (res.headersSent) {
-    return next(error);
-  }
+app.use(notFound);
 
-  res.status(error.status || 500).json({
-    success: false,
-    message: error.status && error.status < 500
-      ? error.message
-      : 'An unexpected server error occurred'
-  });
-});
+app.use(errorHandler);
 
 module.exports = app;
