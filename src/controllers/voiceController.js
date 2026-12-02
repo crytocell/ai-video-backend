@@ -1,317 +1,595 @@
 
+'use strict';
+
 const { getTable } = require('../config/database');
 
-const VOICE_TABLE = 'CHARACTER_VOICES';
-const CHARACTER_TABLE = 'CHARACTERS';
+const CHARACTERS_TABLE = 'CHARACTERS';
+const VOICES_TABLE = 'CHARACTER_VOICES';
+const JOBS_TABLE = 'GENERATION_JOBS';
+const PROJECTS_TABLE = 'PROJECTS';
 
-const allowedAccents = [
+const ALLOWED_ACCENTS = [
   'American',
   'British',
   'Nigerian',
   'Neutral'
 ];
 
-const allowedProviders = [
-  'piper',
-  'xtts',
-  'custom'
+const ALLOWED_GENDERS = [
+  'Male',
+  'Female',
+  'Neutral'
 ];
 
-function getUserId(req) {
-  const userId = req.user?.id || req.user?.userId || req.user?.user_id;
+const ALLOWED_EMOTIONS = [
+  'Neutral',
+  'Happy',
+  'Sad',
+  'Angry',
+  'Excited',
+  'Calm',
+  'Fearful',
+  'Whispering',
+  'Serious',
+  'Romantic'
+];
 
-  if (!userId) {
-    const error = new Error('Authenticated user could not be identified.');
-    error.statusCode = 401;
-    throw error;
-  }
+const ALLOWED_AGES = [
+  'Child',
+  'Teenager',
+  'Young Adult',
+  'Adult',
+  'Middle Aged',
+  'Elderly'
+];
 
-  return userId;
+function escapeFormulaValue(value) {
+  return String(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'");
 }
 
-function formatVoice(record) {
-  const fields = record.fields || {};
+function getField(record, name) {
+  return record?.fields?.[name] ?? null;
+}
 
-  let settings = {};
-
-  try {
-    settings = fields.VoiceSettings
-      ? JSON.parse(fields.VoiceSettings)
-      : {};
-  } catch {
-    settings = {};
-  }
-
+function serializeVoice(record) {
   return {
     id: record.id,
-    characterId: fields.CharacterId || null,
-    provider: fields.Provider || 'piper',
-    voiceModel: fields.VoiceModel || '',
-    accent: fields.Accent || 'Neutral',
-    settings,
-    createdAt: fields.CreatedAt || null
+    name: getField(record, 'Name'),
+    userId: getField(record, 'UserId'),
+    characterId: getField(record, 'CharacterId'),
+    provider: getField(record, 'Provider'),
+    voiceModel: getField(record, 'VoiceModel'),
+    voiceId: getField(record, 'VoiceId'),
+    accent: getField(record, 'Accent'),
+    gender: getField(record, 'Gender'),
+    age: getField(record, 'Age'),
+    emotion: getField(record, 'Emotion'),
+    language: getField(record, 'Language'),
+    settings: getField(record, 'VoiceSettings'),
+    createdAt: getField(record, 'CreatedAt')
   };
 }
 
-function validateVoiceInput(body, isUpdate = false) {
-  const errors = [];
-  const input = {};
+async function findUserCharacter(characterId, userId) {
+  const formula =
+    `AND(RECORD_ID()='${escapeFormulaValue(characterId)}', ` +
+    `{UserId}='${escapeFormulaValue(userId)}')`;
 
-  const provider = body.provider ?? body.Provider;
-  const voiceModel = body.voiceModel ?? body.VoiceModel;
-  const accent = body.accent ?? body.Accent;
-  const settings = body.settings ?? body.VoiceSettings;
+  const records = await getTable(CHARACTERS_TABLE)
+    .select({
+      filterByFormula: formula,
+      maxRecords: 1
+    })
+    .firstPage();
 
-  if (!isUpdate || provider !== undefined) {
-    if (!allowedProviders.includes(provider)) {
-      errors.push('Provider must be piper, xtts, or custom.');
-    } else {
-      input.Provider = provider;
-    }
-  }
-
-  if (!isUpdate || voiceModel !== undefined) {
-    if (
-      typeof voiceModel !== 'string' ||
-      !voiceModel.trim() ||
-      voiceModel.length > 150
-    ) {
-      errors.push('A valid voice model is required (maximum 150 characters).');
-    } else {
-      input.VoiceModel = voiceModel.trim();
-    }
-  }
-
-  if (!isUpdate || accent !== undefined) {
-    if (!allowedAccents.includes(accent)) {
-      errors.push('Accent must be American, British, Nigerian, or Neutral.');
-    } else {
-      input.Accent = accent;
-    }
-  }
-
-  if (settings !== undefined) {
-    if (
-      !settings ||
-      typeof settings !== 'object' ||
-      Array.isArray(settings)
-    ) {
-      errors.push('Voice settings must be an object.');
-    } else {
-      const allowedSettings = ['speed', 'pitch', 'volume'];
-      const cleanSettings = {};
-
-      for (const key of allowedSettings) {
-        if (settings[key] === undefined) continue;
-
-        const value = Number(settings[key]);
-
-        if (!Number.isFinite(value)) {
-          errors.push(`${key} must be a valid number.`);
-          continue;
-        }
-
-        if (key === 'speed' && (value < 0.5 || value > 2)) {
-          errors.push('Speed must be between 0.5 and 2.');
-        } else if (key === 'pitch' && (value < -12 || value > 12)) {
-          errors.push('Pitch must be between -12 and 12.');
-        } else if (key === 'volume' && (value < 0 || value > 1)) {
-          errors.push('Volume must be between 0 and 1.');
-        } else {
-          cleanSettings[key] = value;
-        }
-      }
-
-      input.VoiceSettings = JSON.stringify(cleanSettings);
-    }
-  }
-
-  if (errors.length) {
-    const error = new Error(errors.join(' '));
-    error.statusCode = 400;
-    throw error;
-  }
-
-  return input;
+  return records[0] || null;
 }
 
-async function getOwnedCharacter(characterId, userId) {
-  if (!characterId) {
-    const error = new Error('Character ID is required.');
-    error.statusCode = 400;
-    throw error;
-  }
+async function findUserProject(projectId, userId) {
+  const formula =
+    `AND(RECORD_ID()='${escapeFormulaValue(projectId)}', ` +
+    `{UserId}='${escapeFormulaValue(userId)}')`;
 
-  const character = await getTable(CHARACTER_TABLE).find(characterId);
+  const records = await getTable(PROJECTS_TABLE)
+    .select({
+      filterByFormula: formula,
+      maxRecords: 1
+    })
+    .firstPage();
 
-  if (character.fields.UserId !== userId) {
-    const error = new Error('Character not found.');
-    error.statusCode = 404;
-    throw error;
-  }
-
-  return character;
+  return records[0] || null;
 }
 
-// CREATE A VOICE PROFILE
-async function createVoice(req, res, next) {
+// Create or save a voice profile for a character.
+async function createVoiceProfile(req, res, next) {
   try {
-    const userId = getUserId(req);
-    const characterId = req.body.characterId || req.body.CharacterId;
+    const {
+      characterId,
+      name,
+      voiceId,
+      voiceModel,
+      provider,
+      accent,
+      gender,
+      age,
+      emotion,
+      language,
+      speed,
+      pitch,
+      volume
+    } = req.body || {};
 
-    const character = await getOwnedCharacter(characterId, userId);
-    const input = validateVoiceInput(req.body || {});
+    if (!characterId || !name || !voiceId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Character ID, profile name, and voice ID are required.'
+      });
+    }
 
-    const record = await getTable(VOICE_TABLE).create({
-      UserId: userId,
+    const character = await findUserCharacter(
+      characterId,
+      req.user.id
+    );
+
+    if (!character) {
+      return res.status(404).json({
+        success: false,
+        message: 'Character not found.'
+      });
+    }
+
+    const selectedAccent = accent || 'Neutral';
+    const selectedGender = gender || 'Neutral';
+    const selectedAge = age || 'Adult';
+    const selectedEmotion = emotion || 'Neutral';
+
+    if (!ALLOWED_ACCENTS.includes(selectedAccent)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Unsupported accent.'
+      });
+    }
+
+    if (!ALLOWED_GENDERS.includes(selectedGender)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Unsupported voice gender.'
+      });
+    }
+
+    if (!ALLOWED_AGES.includes(selectedAge)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Unsupported voice age category.'
+      });
+    }
+
+    if (!ALLOWED_EMOTIONS.includes(selectedEmotion)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Unsupported voice emotion.'
+      });
+    }
+
+    const voiceSpeed = speed === undefined ? 1 : Number(speed);
+    const voicePitch = pitch === undefined ? 0 : Number(pitch);
+    const voiceVolume = volume === undefined ? 1 : Number(volume);
+
+    if (
+      !Number.isFinite(voiceSpeed) ||
+      voiceSpeed < 0.5 ||
+      voiceSpeed > 2
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Voice speed must be between 0.5 and 2.'
+      });
+    }
+
+    if (
+      !Number.isFinite(voicePitch) ||
+      voicePitch < -12 ||
+      voicePitch > 12
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Voice pitch must be between -12 and 12.'
+      });
+    }
+
+    if (
+      !Number.isFinite(voiceVolume) ||
+      voiceVolume < 0 ||
+      voiceVolume > 1
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Voice volume must be between 0 and 1.'
+      });
+    }
+
+    const createdAt = new Date().toISOString();
+
+    const voiceFields = {
+      Name: String(name).trim(),
+      UserId: req.user.id,
       CharacterId: character.id,
-      Provider: input.Provider,
-      VoiceModel: input.VoiceModel,
-      Accent: input.Accent,
-      VoiceSettings: input.VoiceSettings || '{}',
-      CreatedAt: new Date().toISOString()
-    });
+      Provider: provider || 'piper',
+      VoiceModel: voiceModel || 'default',
+      VoiceId: String(voiceId).trim(),
+      Accent: selectedAccent,
+      Gender: selectedGender,
+      Age: selectedAge,
+      Emotion: selectedEmotion,
+      Language: language || 'English',
+      VoiceSettings: JSON.stringify({
+        speed: voiceSpeed,
+        pitch: voicePitch,
+        volume: voiceVolume
+      }),
+      CreatedAt: createdAt
+    };
 
-    // Link the new voice profile to its character.
-    await getTable(CHARACTER_TABLE).update(character.id, {
-      VoiceId: record.id
+    const voice = await getTable(VOICES_TABLE).create(
+      voiceFields
+    );
+
+    // Keep the selected voice linked to the character.
+    await getTable(CHARACTERS_TABLE).update(character.id, {
+      VoiceId: voice.id
     });
 
     return res.status(201).json({
       success: true,
-      message: 'Voice profile created successfully.',
-      voice: formatVoice(record)
+      message: 'Character voice profile created.',
+      data: serializeVoice(voice)
     });
   } catch (error) {
     next(error);
   }
 }
 
-// GET VOICE PROFILES FOR A CHARACTER
+// List saved voice profiles for a character.
 async function getCharacterVoices(req, res, next) {
   try {
-    const userId = getUserId(req);
-    const { characterId } = req.params;
+    const character = await findUserCharacter(
+      req.params.characterId,
+      req.user.id
+    );
 
-    await getOwnedCharacter(characterId, userId);
+    if (!character) {
+      return res.status(404).json({
+        success: false,
+        message: 'Character not found.'
+      });
+    }
 
-    const records = await getTable(VOICE_TABLE)
+    const formula =
+      `AND({UserId}='${escapeFormulaValue(req.user.id)}', ` +
+      `{CharacterId}='${escapeFormulaValue(character.id)}')`;
+
+    const records = await getTable(VOICES_TABLE)
       .select({
-        filterByFormula:
-          `AND({UserId}='${userId}', {CharacterId}='${characterId}')`,
+        filterByFormula: formula,
         sort: [{ field: 'CreatedAt', direction: 'desc' }],
         maxRecords: 100
       })
       .all();
 
-    return res.status(200).json({
+    return res.json({
       success: true,
       count: records.length,
-      voices: records.map(formatVoice)
+      data: records.map(serializeVoice)
     });
   } catch (error) {
     next(error);
   }
 }
 
-// GET ONE VOICE PROFILE
-async function getVoice(req, res, next) {
+// Queue a single voice-generation task.
+async function generateVoice(req, res, next) {
   try {
-    const userId = getUserId(req);
-    const { voiceId } = req.params;
+    const {
+      projectId,
+      characterId,
+      text,
+      voiceProfileId,
+      emotion
+    } = req.body || {};
 
-    const record = await getTable(VOICE_TABLE).find(voiceId);
-
-    if (record.fields.UserId !== userId) {
-      return res.status(404).json({
-        success: false,
-        message: 'Voice profile not found.'
-      });
-    }
-
-    return res.status(200).json({
-      success: true,
-      voice: formatVoice(record)
-    });
-  } catch (error) {
-    next(error);
-  }
-}
-
-// UPDATE A VOICE PROFILE
-async function updateVoice(req, res, next) {
-  try {
-    const userId = getUserId(req);
-    const { voiceId } = req.params;
-
-    const table = getTable(VOICE_TABLE);
-    const existing = await table.find(voiceId);
-
-    if (existing.fields.UserId !== userId) {
-      return res.status(404).json({
-        success: false,
-        message: 'Voice profile not found.'
-      });
-    }
-
-    const input = validateVoiceInput(req.body || {}, true);
-
-    if (!Object.keys(input).length) {
+    if (!projectId || !characterId || !text) {
       return res.status(400).json({
         success: false,
-        message: 'Provide at least one voice field to update.'
+        message: 'Project ID, character ID, and text are required.'
       });
     }
 
-    const updated = await table.update(voiceId, input);
+    if (
+      typeof text !== 'string' ||
+      !text.trim() ||
+      text.length > 5000
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Text must contain between 1 and 5000 characters.'
+      });
+    }
 
-    return res.status(200).json({
-      success: true,
-      message: 'Voice profile updated successfully.',
-      voice: formatVoice(updated)
-    });
-  } catch (error) {
-    next(error);
-  }
-}
+    const project = await findUserProject(
+      projectId,
+      req.user.id
+    );
 
-// DELETE A VOICE PROFILE
-async function deleteVoice(req, res, next) {
-  try {
-    const userId = getUserId(req);
-    const { voiceId } = req.params;
-
-    const table = getTable(VOICE_TABLE);
-    const existing = await table.find(voiceId);
-
-    if (existing.fields.UserId !== userId) {
+    if (!project) {
       return res.status(404).json({
         success: false,
-        message: 'Voice profile not found.'
+        message: 'Project not found.'
       });
     }
 
-    await table.destroy(voiceId);
+    const character = await findUserCharacter(
+      characterId,
+      req.user.id
+    );
 
-    // Remove the character's reference to the deleted voice.
-    const characterId = existing.fields.CharacterId;
+    if (
+      !character ||
+      getField(character, 'ProjectId') !== projectId
+    ) {
+      return res.status(404).json({
+        success: false,
+        message: 'Character not found in this project.'
+      });
+    }
 
-    if (characterId) {
-      const character = await getTable(CHARACTER_TABLE).find(characterId);
+    let voiceProfile = null;
 
-      if (
-        character.fields.UserId === userId &&
-        character.fields.VoiceId === voiceId
-      ) {
-        await getTable(CHARACTER_TABLE).update(characterId, {
-          VoiceId: ''
+    if (voiceProfileId) {
+      const formula =
+        `AND(RECORD_ID()='${escapeFormulaValue(voiceProfileId)}', ` +
+        `{UserId}='${escapeFormulaValue(req.user.id)}', ` +
+        `{CharacterId}='${escapeFormulaValue(characterId)}')`;
+
+      const records = await getTable(VOICES_TABLE)
+        .select({
+          filterByFormula: formula,
+          maxRecords: 1
+        })
+        .firstPage();
+
+      voiceProfile = records[0] || null;
+
+      if (!voiceProfile) {
+        return res.status(404).json({
+          success: false,
+          message: 'Voice profile not found.'
         });
       }
     }
 
-    return res.status(200).json({
+    const selectedEmotion =
+      emotion ||
+      getField(voiceProfile, 'Emotion') ||
+      'Neutral';
+
+    if (!ALLOWED_EMOTIONS.includes(selectedEmotion)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Unsupported voice emotion.'
+      });
+    }
+
+    const inputPayload = {
+      text: text.trim(),
+      projectId,
+      characterId,
+      voiceProfileId: voiceProfile?.id || null,
+      voice: voiceProfile
+        ? {
+            voiceId: getField(voiceProfile, 'VoiceId'),
+            provider: getField(voiceProfile, 'Provider'),
+            voiceModel: getField(voiceProfile, 'VoiceModel'),
+            accent: getField(voiceProfile, 'Accent'),
+            gender: getField(voiceProfile, 'Gender'),
+            age: getField(voiceProfile, 'Age'),
+            emotion: selectedEmotion,
+            language: getField(voiceProfile, 'Language'),
+            settings: getField(voiceProfile, 'VoiceSettings')
+          }
+        : {
+            voiceId: 'default',
+            provider: 'piper',
+            accent: 'Neutral',
+            emotion: selectedEmotion
+          }
+    };
+
+    const job = await getTable(JOBS_TABLE).create({
+      Name: `Voice generation - ${character.id}`,
+      UserId: req.user.id,
+      ProjectId: project.id,
+      JobType: 'voice',
+      Provider: inputPayload.voice.provider,
+      Model: inputPayload.voice.voiceModel || 'default',
+      Status: 'Queued',
+      Progress: 0,
+      WorkerAttempts: 0,
+      InputPayload: JSON.stringify(inputPayload),
+      CreatedAt: new Date().toISOString()
+    });
+
+    return res.status(202).json({
       success: true,
-      message: 'Voice profile deleted successfully.'
+      message: 'Voice generation added to the queue.',
+      data: {
+        jobId: job.id,
+        status: 'Queued'
+      }
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+// Queue dialogue spoken by multiple characters.
+async function generateDialogue(req, res, next) {
+  try {
+    const {
+      projectId,
+      sceneId,
+      lines
+    } = req.body || {};
+
+    if (
+      !projectId ||
+      !Array.isArray(lines) ||
+      lines.length < 1 ||
+      lines.length > 30
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Project ID and between 1 and 30 dialogue lines are required.'
+      });
+    }
+
+    const project = await findUserProject(
+      projectId,
+      req.user.id
+    );
+
+    if (!project) {
+      return res.status(404).json({
+        success: false,
+        message: 'Project not found.'
+      });
+    }
+
+    const preparedLines = [];
+
+    for (const line of lines) {
+      if (
+        !line ||
+        typeof line.text !== 'string' ||
+        !line.text.trim() ||
+        !line.characterId
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: 'Every dialogue line needs a character ID and text.'
+        });
+      }
+
+      const character = await findUserCharacter(
+        line.characterId,
+        req.user.id
+      );
+
+      if (
+        !character ||
+        getField(character, 'ProjectId') !== projectId
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: 'A dialogue character does not belong to this project.'
+        });
+      }
+
+      let profile = null;
+
+      const profileId = line.voiceProfileId;
+
+      if (profileId) {
+        const formula =
+          `AND(RECORD_ID()='${escapeFormulaValue(profileId)}', ` +
+          `{UserId}='${escapeFormulaValue(req.user.id)}', ` +
+          `{CharacterId}='${escapeFormulaValue(character.id)}')`;
+
+        const records = await getTable(VOICES_TABLE)
+          .select({
+            filterByFormula: formula,
+            maxRecords: 1
+          })
+          .firstPage();
+
+        profile = records[0] || null;
+
+        if (!profile) {
+          return res.status(400).json({
+            success: false,
+            message: 'A selected character voice profile was not found.'
+          });
+        }
+      }
+
+      const selectedEmotion =
+        line.emotion ||
+        getField(profile, 'Emotion') ||
+        'Neutral';
+
+      if (!ALLOWED_EMOTIONS.includes(selectedEmotion)) {
+        return res.status(400).json({
+          success: false,
+          message: 'A dialogue line contains an unsupported emotion.'
+        });
+      }
+
+      preparedLines.push({
+        characterId: character.id,
+        characterName: getField(character, 'Name'),
+        text: line.text.trim(),
+        emotion: selectedEmotion,
+        voiceProfile: profile
+          ? {
+              id: profile.id,
+              voiceId: getField(profile, 'VoiceId'),
+              provider: getField(profile, 'Provider'),
+              voiceModel: getField(profile, 'VoiceModel'),
+              accent: getField(profile, 'Accent'),
+              gender: getField(profile, 'Gender'),
+              age: getField(profile, 'Age'),
+              language: getField(profile, 'Language'),
+              settings: getField(profile, 'VoiceSettings')
+            }
+          : null
+      });
+    }
+
+    const inputPayload = {
+      projectId,
+      sceneId: sceneId || null,
+      lines: preparedLines
+    };
+
+    const jobFields = {
+      Name: 'Multi-character dialogue generation',
+      UserId: req.user.id,
+      ProjectId: project.id,
+      JobType: 'voice',
+      Provider: 'piper',
+      Model: 'default',
+      Status: 'Queued',
+      Progress: 0,
+      WorkerAttempts: 0,
+      InputPayload: JSON.stringify(inputPayload),
+      CreatedAt: new Date().toISOString()
+    };
+
+    if (sceneId) {
+      jobFields.SceneId = sceneId;
+    }
+
+    const job = await getTable(JOBS_TABLE).create(jobFields);
+
+    return res.status(202).json({
+      success: true,
+      message: 'Dialogue generation added to the queue.',
+      data: {
+        jobId: job.id,
+        status: 'Queued',
+        lineCount: preparedLines.length
+      }
     });
   } catch (error) {
     next(error);
@@ -319,9 +597,8 @@ async function deleteVoice(req, res, next) {
 }
 
 module.exports = {
-  createVoice,
+  createVoiceProfile,
   getCharacterVoices,
-  getVoice,
-  updateVoice,
-  deleteVoice
+  generateVoice,
+  generateDialogue
 };
