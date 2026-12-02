@@ -2,8 +2,12 @@
 'use strict';
 
 const path = require('path');
+
 const { getTable } = require('../config/database');
-const { saveMedia, removeMedia } = require('../services/mediaService');
+const {
+  saveMedia,
+  removeMedia
+} = require('../services/mediaService');
 
 const PROJECTS_TABLE = 'PROJECTS';
 const CHARACTERS_TABLE = 'CHARACTERS';
@@ -15,6 +19,8 @@ const ALLOWED_IMAGE_TYPES = [
   'image/webp'
 ];
 
+const MAX_IMAGE_SIZE = 8 * 1024 * 1024;
+
 function escapeFormulaValue(value) {
   return String(value)
     .replace(/\\/g, '\\\\')
@@ -22,7 +28,27 @@ function escapeFormulaValue(value) {
 }
 
 function getField(record, name) {
-  return record.fields?.[name] ?? null;
+  return record?.fields?.[name] ?? null;
+}
+
+function getStoredMediaKey(result) {
+  if (typeof result === 'string') {
+    return result;
+  }
+
+  return (
+    result?.storageKey ||
+    result?.key ||
+    result?.path ||
+    null
+  );
+}
+
+function sanitizeFileName(fileName) {
+  return path
+    .basename(fileName || 'image')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .slice(0, 150);
 }
 
 async function findUserProject(projectId, userId) {
@@ -31,7 +57,10 @@ async function findUserProject(projectId, userId) {
     `{UserId}='${escapeFormulaValue(userId)}')`;
 
   const records = await getTable(PROJECTS_TABLE)
-    .select({ filterByFormula: formula, maxRecords: 1 })
+    .select({
+      filterByFormula: formula,
+      maxRecords: 1
+    })
     .firstPage();
 
   return records[0] || null;
@@ -43,37 +72,56 @@ async function findUserCharacter(characterId, userId) {
     `{UserId}='${escapeFormulaValue(userId)}')`;
 
   const records = await getTable(CHARACTERS_TABLE)
-    .select({ filterByFormula: formula, maxRecords: 1 })
+    .select({
+      filterByFormula: formula,
+      maxRecords: 1
+    })
     .firstPage();
 
   return records[0] || null;
 }
 
-function getStoredMediaKey(result) {
-  if (typeof result === 'string') return result;
+function validateUploadedImage(file) {
+  if (!file) {
+    return 'Choose an image to upload.';
+  }
 
-  return result?.storageKey || result?.key || result?.path || null;
+  if (!ALLOWED_IMAGE_TYPES.includes(file.mimetype)) {
+    return 'Only JPG, PNG, and WEBP images are supported.';
+  }
+
+  if (!file.size || file.size > MAX_IMAGE_SIZE) {
+    return 'Image must be smaller than 8 MB.';
+  }
+
+  if (!Buffer.isBuffer(file.buffer)) {
+    return 'Uploaded image data is invalid.';
+  }
+
+  return null;
 }
 
 async function uploadImage(req, res, next) {
-  let savedMedia = null;
+  let savedStorageKey = null;
+  let createdAssetId = null;
+  let previousReferenceKey = null;
+  let characterUpdated = false;
 
   try {
-    if (!req.file) {
+    const validationError = validateUploadedImage(req.file);
+
+    if (validationError) {
       return res.status(400).json({
         success: false,
-        message: 'Choose an image to upload.'
+        message: validationError
       });
     }
 
-    if (!ALLOWED_IMAGE_TYPES.includes(req.file.mimetype)) {
-      return res.status(400).json({
-        success: false,
-        message: 'Only JPG, PNG, and WEBP images are supported.'
-      });
-    }
-
-    const { projectId, characterId } = req.body || {};
+    const projectId = req.body?.projectId || null;
+    const characterId =
+      req.params.characterId ||
+      req.body?.characterId ||
+      null;
 
     let project = null;
     let character = null;
@@ -91,12 +139,23 @@ async function uploadImage(req, res, next) {
         });
       }
 
-      const characterProjectId = getField(character, 'ProjectId');
+      previousReferenceKey = getField(
+        character,
+        'ReferenceImageKey'
+      );
 
-      if (projectId && projectId !== characterProjectId) {
+      const characterProjectId = getField(
+        character,
+        'ProjectId'
+      );
+
+      if (
+        projectId &&
+        projectId !== characterProjectId
+      ) {
         return res.status(400).json({
           success: false,
-          message: 'The character does not belong to this project.'
+          message: 'Character does not belong to this project.'
         });
       }
 
@@ -114,7 +173,10 @@ async function uploadImage(req, res, next) {
         }
       }
     } else if (projectId) {
-      project = await findUserProject(projectId, req.user.id);
+      project = await findUserProject(
+        projectId,
+        req.user.id
+      );
 
       if (!project) {
         return res.status(404).json({
@@ -124,85 +186,145 @@ async function uploadImage(req, res, next) {
       }
     }
 
-    const originalName = path.basename(
-      req.file.originalname || 'image'
+    const fileName = sanitizeFileName(
+      req.file.originalname
     );
 
-    const category = characterId ? 'characters' : 'images';
+    const category = characterId
+      ? 'characters'
+      : 'images';
 
-    savedMedia = await saveMedia({
+    const savedMedia = await saveMedia({
       userId: req.user.id,
       category,
-      fileName: originalName,
+      fileName,
       contentType: req.file.mimetype,
       buffer: req.file.buffer
     });
 
-    const storageKey = getStoredMediaKey(savedMedia);
+    savedStorageKey = getStoredMediaKey(savedMedia);
 
-    if (!storageKey) {
+    if (!savedStorageKey) {
       throw new Error(
-        'Media storage did not return a storage key.'
+        'Storage service did not return a storage key.'
       );
     }
 
     if (character) {
-      await getTable(CHARACTERS_TABLE).update(character.id, {
-        ReferenceImageKey: storageKey
-      });
+      await getTable(CHARACTERS_TABLE).update(
+        character.id,
+        {
+          ReferenceImageKey: savedStorageKey
+        }
+      );
+
+      characterUpdated = true;
     }
 
+    const createdAt = new Date().toISOString();
+
     const assetFields = {
-      Name: originalName,
+      Name: fileName,
       UserId: req.user.id,
       Type: 'image',
-      StorageKey: storageKey,
+      StorageKey: savedStorageKey,
       ContentType: req.file.mimetype,
       FileSize: req.file.size,
-      CreatedAt: new Date().toISOString()
+      CreatedAt: createdAt
     };
 
     if (project) {
       assetFields.ProjectId = project.id;
     }
 
-    if (characterId) {
-      assetFields.SceneId = '';
+    if (character) {
+      assetFields.CharacterId = character.id;
     }
 
-    const asset = await getTable(ASSETS_TABLE).create(assetFields);
+    const asset = await getTable(ASSETS_TABLE).create(
+      assetFields
+    );
+
+    createdAssetId = asset.id;
+
+    // Keep the previous image until the new upload and
+    // asset record have both succeeded.
+    if (
+      character &&
+      previousReferenceKey &&
+      previousReferenceKey !== savedStorageKey
+    ) {
+      try {
+        await removeMedia({
+          userId: req.user.id,
+          storageKey: previousReferenceKey
+        });
+      } catch (cleanupError) {
+        console.error(
+          'Previous character image cleanup failed:',
+          cleanupError.message
+        );
+      }
+    }
 
     return res.status(201).json({
       success: true,
       message: character
-        ? 'Character reference image uploaded.'
+        ? 'Character reference image uploaded successfully.'
         : 'Image uploaded successfully.',
       data: {
         assetId: asset.id,
         projectId: project?.id || null,
         characterId: character?.id || null,
-        storageKey,
+        storageKey: savedStorageKey,
+        fileName,
         contentType: req.file.mimetype,
         fileSize: req.file.size,
-        createdAt: assetFields.CreatedAt
+        createdAt
       }
     });
   } catch (error) {
-    if (savedMedia) {
-      const storageKey = getStoredMediaKey(savedMedia);
+    // Best-effort rollback if the Airtable operation fails.
+    if (createdAssetId) {
+      try {
+        await getTable(ASSETS_TABLE).destroy(
+          createdAssetId
+        );
+      } catch (cleanupError) {
+        console.error(
+          'Asset record rollback failed:',
+          cleanupError.message
+        );
+      }
+    }
 
-      if (storageKey) {
-        try {
-          await removeMedia({
-            userId: req.user.id,
-            storageKey
-          });
-        } catch (cleanupError) {
-          console.error(
-            'Uploaded media cleanup failed:',
-            cleanupError.message
-          );
-        }
+    if (characterUpdated && req.params.characterId) {
+      try {
+        await getTable(CHARACTERS_TABLE).update(
+          req.params.characterId,
+          {
+            ReferenceImageKey: previousReferenceKey || ''
+          }
+        );
+      } catch (cleanupError) {
+        console.error(
+          'Character reference rollback failed:',
+          cleanupError.message
+        );
+      }
+    }
+
+    if (savedStorageKey) {
+      try {
+        await removeMedia({
+          userId: req.user.id,
+          storageKey: savedStorageKey
+        });
+      } catch (cleanupError) {
+        console.error(
+          'Uploaded media rollback failed:',
+          cleanupError.message
+        );
       }
     }
 
