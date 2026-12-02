@@ -8,7 +8,7 @@ const { checkDatabase } = require('./config/database');
 const authRoutes = require('./routes/authRoutes');
 
 const app = express();
-
+const videoRoutes = require('./routes/videoRoutes');
 app.set('trust proxy', 1);
 
 app.use(helmet());
