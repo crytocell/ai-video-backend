@@ -6,7 +6,7 @@ const rateLimit = require('express-rate-limit');
 
 const { checkDatabase } = require('./config/database');
 const authRoutes = require('./routes/authRoutes');
-
+app.use('/api/videos', videoRoutes);
 const app = express();
 const videoRoutes = require('./routes/videoRoutes');
 app.set('trust proxy', 1);
