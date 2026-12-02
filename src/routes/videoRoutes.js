@@ -1,18 +1,23 @@
 
-const router = require('express').Router();
+'use strict';
 
+const express = require('express');
 const { protect } = require('../middleware/auth');
 
 const {
-  generate,
-  status,
-  cancel
+  generateVideo,
+  getVideoJob,
+  getProjectVideoJobs,
+  cancelVideoJob
 } = require('../controllers/videoController');
+
+const router = express.Router();
 
 router.use(protect);
 
-router.post('/generate', generate);
-router.get('/jobs/:id', status);
-router.delete('/jobs/:id', cancel);
+router.post('/generate', generateVideo);
+router.get('/jobs/:jobId', getVideoJob);
+router.get('/projects/:projectId/jobs', getProjectVideoJobs);
+router.post('/jobs/:jobId/cancel', cancelVideoJob);
 
 module.exports = router;
