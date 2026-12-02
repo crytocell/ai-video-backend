@@ -2,7 +2,15 @@
 'use strict';
 
 const jobQueue = require('../services/jobQueue');
-const { getRenderStatus } = require('../services/videoRendering');
+const mediaService = require('../services/mediaService');
+
+const {
+  getRenderStatus
+} = require('../services/videoRendering');
+
+const {
+  downloadRenderOutput
+} = require('../providers/video/renderWorker');
 
 const TERMINAL_STATUSES = [
   'Completed',
@@ -13,7 +21,13 @@ const TERMINAL_STATUSES = [
 function normalizeStatus(status) {
   const value = String(status || '').trim().toLowerCase();
 
-  if (['completed', 'complete', 'success', 'succeeded', 'done'].includes(value)) {
+  if ([
+    'completed',
+    'complete',
+    'success',
+    'succeeded',
+    'done'
+  ].includes(value)) {
     return 'Completed';
   }
 
@@ -25,12 +39,20 @@ function normalizeStatus(status) {
     return 'Cancelled';
   }
 
-  if (['queued', 'pending', 'submitted'].includes(value)) {
-    return 'Queued';
-  }
-
   return 'Processing';
 }
+
+function normalizeProgress(value) {
+  const progress = Number(value);
+
+  if (!Number.isFinite(progress)) return 0;
+
+  return Math.max(0, Math.min(99, Math.round(progress)));
+}
+
+// ============================================
+// MONITOR ONE RENDER JOB
+// ============================================
 
 async function monitorRenderJob(jobId) {
   if (!jobId) {
@@ -59,121 +81,173 @@ async function monitorRenderJob(jobId) {
     throw new Error('Render job has no external provider task ID.');
   }
 
+  // ----------------------------------------
+  // 1. CHECK EXTERNAL RENDER STATUS
+  // ----------------------------------------
+
   const providerResult = await getRenderStatus(
     job.providerTaskId
   );
 
   if (!providerResult || providerResult.success === false) {
     throw new Error(
-      providerResult?.error || 'Could not retrieve render status.'
+      providerResult?.error ||
+      'Could not retrieve render status.'
     );
   }
 
-  const providerStatus = normalizeStatus(
-    providerResult.status
-  );
+  const status = normalizeStatus(providerResult.status);
 
-  const progress = Math.max(
-    0,
-    Math.min(100, Number(providerResult.progress) || 0)
-  );
+  // ----------------------------------------
+  // 2. HANDLE PROVIDER FAILURE
+  // ----------------------------------------
 
-  // Provider reports a failure.
-  if (providerStatus === 'Failed') {
+  if (status === 'Failed') {
     await jobQueue.updateJob(jobId, {
       status: 'Failed',
-      progress,
-      error: providerResult.error || 'External video rendering failed.',
+      progress: 0,
+      error: providerResult.error ||
+        'External video rendering failed.',
       output: {
-        providerStatus: providerResult.status,
-        providerTaskId: job.providerTaskId
+        providerTaskId: job.providerTaskId,
+        providerStatus: providerResult.status
       }
     });
 
     return {
       success: false,
       finished: true,
-      message: 'The external render failed.',
       job: await jobQueue.getJob(jobId)
     };
   }
 
-  // Provider reports cancellation.
-  if (providerStatus === 'Cancelled') {
+  // ----------------------------------------
+  // 3. HANDLE PROVIDER CANCELLATION
+  // ----------------------------------------
+
+  if (status === 'Cancelled') {
     await jobQueue.updateJob(jobId, {
       status: 'Cancelled',
-      error: providerResult.error || 'External render was cancelled.'
+      error: 'External video rendering was cancelled.',
+      output: {
+        providerTaskId: job.providerTaskId,
+        providerStatus: providerResult.status
+      }
     });
 
     return {
       success: false,
       finished: true,
-      message: 'The external render was cancelled.',
       job: await jobQueue.getJob(jobId)
     };
   }
 
-  // Provider has finished rendering, but the file still
-  // needs to be transferred into Flow's media storage.
-  if (providerStatus === 'Completed') {
-    if (!providerResult.storageKey) {
-      await jobQueue.updateJob(jobId, {
-        status: 'Processing',
-        progress: 99,
-        output: {
-          providerStatus: 'Completed',
-          providerTaskId: job.providerTaskId,
-          transferStatus: 'WaitingForProviderStorageKey'
-        },
-        error: ''
-      });
+  // ----------------------------------------
+  // 4. PROVIDER STILL RENDERING
+  // ----------------------------------------
 
-      return {
-        success: false,
-        finished: false,
-        transferPending: true,
-        message: 'Provider finished rendering but has not supplied an output storage key.'
-      };
-    }
+  if (status !== 'Completed') {
+    const progress = normalizeProgress(
+      providerResult.progress
+    );
 
     await jobQueue.updateJob(jobId, {
       status: 'Processing',
-      progress: 99,
+      progress,
+      error: '',
       output: {
-        providerStatus: 'Completed',
         providerTaskId: job.providerTaskId,
-        providerStorageKey: providerResult.storageKey,
-        transferStatus: 'Pending'
-      },
-      error: ''
+        providerStatus: providerResult.status || 'Processing',
+        progress
+      }
     });
 
     return {
       success: true,
       finished: false,
-      transferPending: true,
-      message: 'Rendering finished. The MP4 still needs to be transferred into Flow media storage.',
-      providerStorageKey: providerResult.storageKey,
+      progress,
       job: await jobQueue.getJob(jobId)
     };
   }
 
-  // Provider is still queued or processing.
+  // ----------------------------------------
+  // 5. DOWNLOAD COMPLETED MP4
+  // ----------------------------------------
+
   await jobQueue.updateJob(jobId, {
     status: 'Processing',
-    progress,
+    progress: 99,
+    error: '',
     output: {
-      providerStatus: providerResult.status || 'Processing',
-      providerTaskId: job.providerTaskId
-    },
+      providerTaskId: job.providerTaskId,
+      providerStatus: 'Completed',
+      transferStatus: 'Downloading'
+    }
+  });
+
+  const downloaded = await downloadRenderOutput(
+    job.providerTaskId
+  );
+
+  if (
+    !downloaded ||
+    !Buffer.isBuffer(downloaded.buffer) ||
+    downloaded.buffer.length === 0
+  ) {
+    throw new Error(
+      'Render worker did not return a valid MP4 file.'
+    );
+  }
+
+  // ----------------------------------------
+  // 6. SAVE MP4 INTO FLOW MEDIA STORAGE
+  // ----------------------------------------
+
+  const saved = await mediaService.saveMedia({
+    userId: job.userId,
+    projectId: job.projectId,
+    category: 'videos',
+    fileName: `${job.id}-final.mp4`,
+    contentType: 'video/mp4',
+    buffer: downloaded.buffer
+  });
+
+  if (!saved?.success || !saved.key) {
+    throw new Error(
+      'The completed MP4 could not be saved to Flow media storage.'
+    );
+  }
+
+  // ----------------------------------------
+  // 7. MARK JOB COMPLETED
+  // ----------------------------------------
+
+  const output = {
+    provider: 'render-worker',
+    providerTaskId: job.providerTaskId,
+    storageKey: saved.key,
+    contentType: 'video/mp4',
+    fileSize: downloaded.buffer.length,
+    transferStatus: 'Completed',
+    completedAt: new Date().toISOString()
+  };
+
+  await jobQueue.updateJob(jobId, {
+    status: 'Completed',
+    progress: 100,
+    storageKey: saved.key,
+    output,
     error: ''
   });
 
+  console.log(
+    `[RenderMonitor] Render completed and saved: ${jobId}`
+  );
+
   return {
     success: true,
-    finished: false,
-    progress,
-    providerStatus: providerResult.status || 'Processing',
+    finished: true,
+    storageKey: saved.key,
     job: await jobQueue.getJob(jobId)
   };
 }
