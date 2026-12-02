@@ -1,183 +1,255 @@
-Flow AI Studio — Airtable Database Schema
 
-This document defines the Airtable tables and fields used by the Flow AI Studio backend.
+# FLOW AI STUDIO — AIRTABLE DATABASE SCHEMA
 
-Important: Table names and field names must match exactly. The backend uses Airtable record IDs for relationships such as ProjectId, SceneId, and UserId; these are stored as single-line text fields, not Airtable linked-record fields.
+Version: 1.0
+Database: Airtable
+Platform: Flow AI Studio
+
+## IMPORTANT
+
+Flow AI Studio is free to use.
+
+Create the following nine tables.
+
+---
+
+# 1. Users
+
+Table name: `Users`
+
+| Field | Airtable type | Notes |
+|---|---|---|
+| Name | Single line text | Primary field |
+| Email | Email | User email |
+| PasswordHash | Single line text | Hashed password only |
+| Role | Single line text | user or admin |
+| Status | Single line text | Active or Disabled |
+| CreatedAt | Date with time | Registration date |
+| LastLoginAt | Date with time | Last login |
+
+Email should be unique. Enforce this in the application.
+
+---
+
+# 2. Projects
+
+Table name: `Projects`
+
+| Field | Airtable type | Notes |
+|---|---|---|
+| Name | Single line text | Primary field |
+| UserId | Single line text | Owner's Airtable record ID |
+| Title | Single line text | Project title |
+| Description | Long text | Project description |
+| Status | Single line text | Draft, Processing, Completed, Failed |
+| CreatedAt | Date with time | Creation date |
+| UpdatedAt | Date with time | Last update |
+
+---
+
+# 3. Characters
+
+Table name: `Characters`
+
+| Field | Airtable type | Notes |
+|---|---|---|
+| Name | Single line text | Primary field |
+| UserId | Single line text | Owner |
+| ProjectId | Single line text | Associated project |
+| Appearance | Long text | Character appearance description |
+| Gender | Single line text | Character voice preference |
+| ReferenceImageKey | Single line text | Stored reference image key |
+| VoiceId | Single line text | Associated voice profile ID |
+| CreatedAt | Date with time | Creation date |
+
+---
+
+# 4. CharacterVoices
+
+Table name: `CharacterVoices`
+
+| Field | Airtable type | Notes |
+|---|---|---|
+| Name | Single line text | Primary field |
+| UserId | Single line text | Owner |
+| CharacterId | Single line text | Character record ID |
+| Provider | Single line text | Voice provider |
+| VoiceModel | Single line text | Voice model |
+| VoiceId | Single line text | Provider voice identifier |
+| Accent | Single line text | American or British |
+| Gender | Single line text | Male or Female |
+| Age | Single line text | Preferred voice age |
+| Emotion | Single line text | Voice emotion |
+| Language | Single line text | English |
+| VoiceSettings | Long text | JSON voice settings |
+| CreatedAt | Date with time | Creation date |
+
+Supported accent values:
+- American
+- British
+
+Do not add Nigerian or Neutral accent options.
+
+---
+
+# 5. Scenes
+
+Table name: `Scenes`
+
+| Field | Airtable type | Notes |
+|---|---|---|
+| Name | Single line text | Primary field |
+| UserId | Single line text | Owner |
+| ProjectId | Single line text | Associated project |
+| SceneNumber | Number | Scene order |
+| Description | Long text | Scene description |
+| Prompt | Long text | Video generation prompt |
+| Duration | Number | Scene duration in seconds |
+| Status | Single line text | Draft, Queued, Processing, Completed, Failed |
+| VideoAssetId | Single line text | Generated video asset ID |
+| CreatedAt | Date with time | Creation date |
+
+---
+
+# 6. GenerationJobs
+
+Table name: `GenerationJobs`
+
+This table controls video generation, voice generation, lip-sync, scripts, and rendering.
+
+| Field | Airtable type | Notes |
+|---|---|---|
+| Name | Single line text | Primary field |
+| UserId | Single line text | Job owner |
+| ProjectId | Single line text | Associated project |
+| SceneId | Single line text | Associated scene |
+| JobType | Single line text | video, voice, lipsync, render, script |
+| Provider | Single line text | Processing provider |
+| ProviderTaskId | Single line text | External provider task ID |
+| Model | Single line text | Selected model |
+| Prompt | Long text | Generation prompt |
+| Duration | Number | Requested duration |
+| AspectRatio | Single line text | Video aspect ratio |
+| Status | Single line text | Queued, Processing, Completed, Failed, Cancelled |
+| Progress | Number | Processing percentage |
+| WorkerAttempts | Number | Number of attempts |
+| InputPayload | Long text | JSON input |
+| OutputPayload | Long text | JSON output |
+| Error | Long text | Error details |
+| StorageKey | Single line text | Generated media storage key |
+| VideoUrl | URL | Optional video URL |
+| CreatedAt | Date with time | Job creation |
+| WorkerStartedAt | Date with time | Worker start |
+| WorkerHeartbeatAt | Date with time | Last worker heartbeat |
+| CompletedAt | Date with time | Completion time |
+| IdempotencyKey | Single line text | Prevents duplicate job submissions |
+
+Important:
+- Progress should be a number between 0 and 100.
+- InputPayload and OutputPayload contain JSON strings.
+- WorkerHeartbeatAt is required by the render scheduler.
+- WorkerAttempts should default to 0.
+- Do not use Airtable linked-record fields for IDs unless the application is updated to support them.
+
+---
+
+# 7. GeneratedAssets
+
+Table name: `GeneratedAssets`
+
+Stores generated and uploaded images, videos, audio, and other media references.
+
+| Field | Airtable type | Notes |
+|---|---|---|
+| Name | Single line text | Primary field |
+| UserId | Single line text | Owner |
+| ProjectId | Single line text | Associated project |
+| JobId | Single line text | Generation job ID |
+| SceneId | Single line text | Associated scene |
+| CharacterId | Single line text | Associated character |
+| Type | Single line text | image, video, audio, character, thumbnail, export |
+| FileUrl | URL | Optional public file URL |
+| StorageKey | Single line text | Storage location |
+| ContentType | Single line text | MIME type |
+| FileSize | Number | Size in bytes |
+| Duration | Number | Duration in seconds |
+| Provider | Single line text | Generation provider |
+| CreatedAt | Date with time | Creation date |
+
+StorageKey is the important field when media is stored privately.
+
+---
+
+# 8. ProviderConfigs
+
+Table name: `ProviderConfigs`
+
+Stores configuration information for generation providers.
+
+| Field | Airtable type | Notes |
+|---|---|---|
+| Name | Single line text | Primary field |
+| Provider | Single line text | Provider name |
+| ProviderType | Single line text | video, voice, text, lipsync, render |
+| Enabled | Checkbox | Whether provider is enabled |
+| Priority | Number | Provider selection priority |
+| Model | Single line text | Default model |
+| Endpoint | URL | Provider endpoint |
+| Configuration | Long text | Non-secret JSON configuration |
+| CreatedAt | Date with time | Creation date |
+| UpdatedAt | Date with time | Last update |
+
+Never store API secrets or worker passwords in this table.
+
+Keep secrets in environment variables.
+
+---
+
+# 9. WebhookEvents
+
+Table name: `WebhookEvents`
+
+Tracks external provider callbacks and webhook processing.
+
+| Field | Airtable type | Notes |
+|---|---|---|
+| Name | Single line text | Primary field |
+| Provider | Single line text | Provider name |
+| EventId | Single line text | External event identifier |
+| EventType | Single line text | Event type |
+| JobId | Single line text | Associated job |
+| ProviderTaskId | Single line text | External task ID |
+| Payload | Long text | Webhook JSON |
+| Status | Single line text | Received, Processed, Failed |
+| Error | Long text | Processing error |
+| ReceivedAt | Date with time | Receipt time |
+| ProcessedAt | Date with time | Processing time |
+
+---
+
+# FINAL TABLE CHECKLIST
+
+Create exactly these nine tables:
 
 1. Users
-
-Field	Airtable type	Purpose
-Name	Single line text	User’s display name
-Email	Email	Login email; keep unique in application logic
-PasswordHash	Single line text	Hashed password only
-Role	Single line text	user or admin
-Status	Single line text	Active, Suspended, or Disabled
-Credits	Number	Available generation credits
-CreatedAt	Date/time	Registration date
-LastLoginAt	Date/time	Most recent login
-
 2. Projects
-
-Field	Airtable type	Purpose
-Name	Single line text	Project name
-UserId	Single line text	Owner’s Airtable user record ID
-Description	Long text	Project description
-Status	Single line text	Draft, Processing, Completed, or Failed
-AspectRatio	Single line text	16:9, 9:16, or 1:1
-VisualStyle	Single line text	Project-wide visual style
-ScriptJson	Long text	Generated screenplay JSON
-StoryboardJson	Long text	Generated storyboard JSON
-TotalDuration	Number	Planned total duration in seconds
-CreatedAt	Date/time	Creation date
-UpdatedAt	Date/time	Last update
-
 3. Characters
-
-Field	Airtable type	Purpose
-Name	Single line text	Character name
-UserId	Single line text	Owner’s user record ID
-ProjectId	Single line text	Parent project record ID
-Description	Long text	Character background
-Appearance	Long text	Physical appearance and identifying details
-Clothing	Long text	Clothing description
-Hairstyle	Long text	Hair description
-FacialFeatures	Long text	Facial details
-VoiceId	Single line text	Selected voice identifier
-ReferenceImageKey	Single line text	Netlify Blobs storage key
-CreatedAt	Date/time	Creation date
-
 4. CharacterVoices
-
-Field	Airtable type	Purpose
-Name	Single line text	Voice profile name
-UserId	Single line text	Owner’s user record ID
-CharacterId	Single line text	Character record ID
-Provider	Single line text	Voice provider
-VoiceModel	Single line text	Model identifier
-Accent	Single line text	American, British, Nigerian, or Neutral
-Language	Single line text	Voice language
-VoiceSettings	Long text	JSON settings such as speed and pitch
-CreatedAt	Date/time	Creation date
-
 5. Scenes
-
-Field	Airtable type	Purpose
-Name	Single line text	Optional scene label
-UserId	Single line text	Owner’s user record ID
-ProjectId	Single line text	Parent project record ID
-CharacterIds	Long text	JSON array of character record IDs
-SceneNumber	Number	Scene order
-Description	Long text	What happens in the scene
-Prompt	Long text	Video generation prompt
-Duration	Number	Scene duration in seconds
-Status	Single line text	Draft, Queued, Processing, Completed, or Failed
-VideoAssetId	Single line text	Generated asset record ID
-CreatedAt	Date/time	Creation date
-
 6. GenerationJobs
-
-This is the main generation queue table. Every script, video, voice, lip-sync, and rendering task is recorded here.
-
-Field	Airtable type	Purpose
-Name	Single line text	Job label
-UserId	Single line text	Owner’s user record ID
-ProjectId	Single line text	Parent project record ID
-SceneId	Single line text	Related scene record ID
-JobType	Single line text	script, video, voice, lipsync, or render
-Provider	Single line text	Selected provider
-ProviderTaskId	Single line text	External worker task ID
-Prompt	Long text	Generation prompt
-Model	Single line text	Model identifier
-Duration	Number	Requested duration in seconds
-AspectRatio	Single line text	Requested aspect ratio
-Status	Single line text	Queued, Processing, Completed, Failed, or Cancelled
-Progress	Number	Progress percentage from 0 to 100
-Error	Long text	Failure details
-WorkerStartedAt	Date/time	When a worker started processing
-WorkerHeartbeatAt	Date/time	Most recent worker heartbeat
-WorkerAttempts	Number	Number of processing attempts
-InputPayload	Long text	JSON input data
-OutputPayload	Long text	JSON result data
-IdempotencyKey	Single line text	Prevents duplicate job submissions
-StorageKey	Single line text	Generated file storage key
-VideoUrl	URL	Public or signed video URL, if available
-CreatedAt	Date/time	Job creation time
-CompletedAt	Date/time	Completion time
-
 7. GeneratedAssets
-
-Field	Airtable type	Purpose
-Name	Single line text	Asset filename or label
-UserId	Single line text	Owner’s user record ID
-ProjectId	Single line text	Parent project record ID
-JobId	Single line text	Generation job record ID
-SceneId	Single line text	Related scene record ID
-Type	Single line text	video, image, audio, thumbnail, or export
-FileUrl	URL	Accessible file URL, if available
-StorageKey	Single line text	Netlify Blobs storage key
-ContentType	Single line text	MIME type
-FileSize	Number	File size in bytes
-Duration	Number	Media duration in seconds, where applicable
-Provider	Single line text	Provider that generated the asset
-CreatedAt	Date/time	Asset creation time
-
 8. ProviderConfigs
+9. WebhookEvents
 
-Field	Airtable type	Purpose
-ProviderId	Single line text	Internal provider identifier
-ProviderName	Single line text	Display name
-ProviderType	Single line text	video, voice, text, lipsync, or render
-Enabled	Checkbox	Whether the provider is enabled
-Priority	Number	Provider selection priority
-Endpoint	URL	Provider endpoint
-LastCheckedAt	Date/time	Last health check
-Status	Single line text	Provider health status
+## Important implementation notes
 
-Do not store provider secrets or private API tokens in Airtable.
+- Use the exact table and field names above.
+- Use Single line text for record IDs such as UserId, ProjectId, SceneId, and JobId.
+- Use Date with time for timestamps.
+- Use Long text for JSON payloads and descriptions.
+- Use Number for durations, file sizes, progress, and attempts.
+- Keep passwords hashed.
+- Keep provider secrets outside Airtable.
+- Do not create credit, subscription, payment, billing, or wallet functionality.
 
-9. CreditTransactions
-
-Field	Airtable type	Purpose
-Name	Single line text	Transaction description
-UserId	Single line text	User record ID
-Type	Single line text	credit, debit, refund, or adjustment
-Amount	Number	Transaction amount
-BalanceAfter	Number	User balance after transaction
-Description	Long text	Explanation
-ReferenceId	Single line text	Related job or transaction ID
-CreatedAt	Date/time	Transaction date
-
-10. Subscriptions
-
-Field	Airtable type	Purpose
-Name	Single line text	Subscription label
-UserId	Single line text	User record ID
-Plan	Single line text	Subscription plan
-Status	Single line text	Active, Expired, or Cancelled
-StartedAt	Date/time	Start date
-ExpiresAt	Date/time	Expiry date
-
-11. WebhookEvents
-
-Field	Airtable type	Purpose
-Name	Single line text	Event label
-Provider	Single line text	Event source
-EventId	Single line text	Provider event ID
-EventType	Single line text	Event type
-Payload	Long text	Original JSON payload
-Processed	Checkbox	Whether event was processed
-CreatedAt	Date/time	Event received time
-
-⸻
-
-Database setup rules
-
-1. Create the tables using the exact names shown above.
-2. Use the first column as the primary field. The suggested primary field is Name in tables where it appears. For tables without a Name field, use a single-line text primary field called Name and include it in the table.
-3. Keep record IDs in the text relationship fields. The application uses these IDs to look up related records.
-4. Never store plain-text passwords, API tokens, or worker secrets.
-5. Enforce unique user emails and idempotency keys in backend application logic; Airtable does not provide a database-style unique constraint.
-6. Airtable is the application database, not the media file store. Store media in object storage and save its storage key and metadata here.
-7. Do not enable generation workers until the queue, worker locking, and recovery logic have been reviewed.
-
-Schema status: Prepared for later Airtable setup. No Airtable tables have been created by this document.
+This schema is the database specification. The application code must still be checked against it before creating the Airtable tables.
