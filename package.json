@@ -21,6 +21,7 @@
     "jsonwebtoken": "^9.0.2",
     "serverless-http": "^3.2.0",
     "zod": "^3.24.2"
+    "uuid": "^11.1.0"
   },
   "devDependencies": {
     "netlify-cli": "^23.0.0"
