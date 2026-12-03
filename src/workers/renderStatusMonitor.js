@@ -16,12 +16,14 @@ const {
 
 const MAX_OUTPUT_SIZE = 100 * 1024 * 1024;
 
-function isLockUnavailable(result) {
-  return Boolean(
-    result &&
-    result.acquired === false &&
-    result.skipped === true
-  );
+// ============================================
+// HELPERS
+// ============================================
+
+function ensureLockOwned(isLockLost) {
+  if (typeof isLockLost !== 'function' || isLockLost()) {
+    throw new Error('Render monitoring lock was lost.');
+  }
 }
 
 function normalizeStatus(status) {
@@ -61,25 +63,34 @@ function validateDownload(download) {
   }
 
   if (download.buffer.length > MAX_OUTPUT_SIZE) {
-    throw new Error('Rendered video exceeds the 100 MB limit.');
+    throw new Error(
+      'Rendered video exceeds the 100 MB limit.'
+    );
   }
 
   const contentType = String(
     download.contentType || 'video/mp4'
-  ).toLowerCase();
+  )
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
 
   if (
     contentType !== 'video/mp4' &&
     contentType !== 'application/octet-stream'
   ) {
-    throw new Error('Rendered output is not an MP4 video.');
+    throw new Error(
+      'Rendered output is not an MP4 video.'
+    );
   }
 
   if (
     download.buffer.length < 12 ||
     download.buffer.toString('ascii', 4, 8) !== 'ftyp'
   ) {
-    throw new Error('Rendered output is not a valid MP4 file.');
+    throw new Error(
+      'Rendered output is not a valid MP4 file.'
+    );
   }
 
   return true;
@@ -92,16 +103,20 @@ function makeFileName(job) {
   return `flow-render-${safeId || Date.now()}.mp4`;
 }
 
-async function saveCompletedRender(job, isLockLost = () => false) {
-  validateJob(job);
+// ============================================
+// SAVE COMPLETED RENDER
+// ============================================
 
-  if (isLockLost()) {
-    throw new Error('Render monitoring lock was lost.');
-  }
+async function saveCompletedRender(
+  job,
+  isLockLost = () => false
+) {
+  validateJob(job);
+  ensureLockOwned(isLockLost);
 
   const fileName = makeFileName(job);
 
-  // Check Airtable first to avoid creating duplicate export assets.
+  // Recover an asset created by an earlier monitoring attempt.
   const existingAsset = await assetService.findGeneratedAsset({
     jobId: job.id,
     type: 'export',
@@ -109,28 +124,29 @@ async function saveCompletedRender(job, isLockLost = () => false) {
     userId: job.userId
   });
 
-  if (existingAsset && existingAsset.storageKey) {
-    if (isLockLost()) {
-      throw new Error('Render monitoring lock was lost.');
-    }
+  ensureLockOwned(isLockLost);
 
-    const completedJob = await jobQueue.updateJob(job.id, {
-      status: 'Completed',
-      progress: 100,
-      storageKey: existingAsset.storageKey,
-      videoUrl: existingAsset.fileUrl || null,
-      error: null,
-      completedAt: new Date().toISOString(),
-      outputPayload: {
-        taskId: job.providerTaskId,
+  if (existingAsset && existingAsset.storageKey) {
+    const completedJob = await jobQueue.updateJob(
+      job.id,
+      {
+        status: 'Completed',
+        progress: 100,
         storageKey: existingAsset.storageKey,
-        fileUrl: existingAsset.fileUrl || null,
-        contentType: existingAsset.contentType || 'video/mp4',
-        fileSize: existingAsset.fileSize || null,
-        assetId: existingAsset.id,
-        recovered: true
+        videoUrl: existingAsset.fileUrl || null,
+        error: null,
+        completedAt: new Date().toISOString(),
+        outputPayload: {
+          taskId: job.providerTaskId,
+          storageKey: existingAsset.storageKey,
+          fileUrl: existingAsset.fileUrl || null,
+          contentType: existingAsset.contentType || 'video/mp4',
+          fileSize: existingAsset.fileSize || null,
+          assetId: existingAsset.id,
+          recovered: true
+        }
       }
-    });
+    );
 
     return {
       success: true,
@@ -140,18 +156,15 @@ async function saveCompletedRender(job, isLockLost = () => false) {
     };
   }
 
-  // Download the completed output from the render worker.
+  // Download the completed video.
   const download = await downloadRenderOutput(
     job.providerTaskId
   );
 
   validateDownload(download);
+  ensureLockOwned(isLockLost);
 
-  if (isLockLost()) {
-    throw new Error('Render monitoring lock was lost.');
-  }
-
-  // Store the finished video in the main Flow media store.
+  // Save the video in the main Flow media store.
   const savedMedia = await mediaService.saveMedia({
     userId: job.userId,
     category: 'exports',
@@ -160,15 +173,19 @@ async function saveCompletedRender(job, isLockLost = () => false) {
     buffer: download.buffer
   });
 
-  if (!savedMedia || !savedMedia.success || !savedMedia.key) {
-    throw new Error('Could not save the rendered video.');
+  if (
+    !savedMedia ||
+    !savedMedia.success ||
+    !savedMedia.key
+  ) {
+    throw new Error(
+      'Could not save the rendered video.'
+    );
   }
 
-  if (isLockLost()) {
-    throw new Error('Render monitoring lock was lost.');
-  }
+  ensureLockOwned(isLockLost);
 
-  // Create the corresponding GeneratedAssets record.
+  // Create the GeneratedAssets record.
   const asset = await assetService.createGeneratedAsset({
     name: fileName,
     userId: job.userId,
@@ -188,27 +205,28 @@ async function saveCompletedRender(job, isLockLost = () => false) {
     );
   }
 
-  if (isLockLost()) {
-    throw new Error('Render monitoring lock was lost.');
-  }
+  ensureLockOwned(isLockLost);
 
-  // Mark the original Airtable job as completed.
-  const completedJob = await jobQueue.updateJob(job.id, {
-    status: 'Completed',
-    progress: 100,
-    storageKey: savedMedia.key,
-    videoUrl: asset.fileUrl || null,
-    error: null,
-    completedAt: new Date().toISOString(),
-    outputPayload: {
-      taskId: job.providerTaskId,
+  // Complete the original generation job.
+  const completedJob = await jobQueue.updateJob(
+    job.id,
+    {
+      status: 'Completed',
+      progress: 100,
       storageKey: savedMedia.key,
-      fileUrl: asset.fileUrl || null,
-      contentType: 'video/mp4',
-      fileSize: savedMedia.size || download.buffer.length,
-      assetId: asset.id
+      videoUrl: asset.fileUrl || null,
+      error: null,
+      completedAt: new Date().toISOString(),
+      outputPayload: {
+        taskId: job.providerTaskId,
+        storageKey: savedMedia.key,
+        fileUrl: asset.fileUrl || null,
+        contentType: 'video/mp4',
+        fileSize: savedMedia.size || download.buffer.length,
+        assetId: asset.id
+      }
     }
-  });
+  );
 
   return {
     success: true,
@@ -218,12 +236,13 @@ async function saveCompletedRender(job, isLockLost = () => false) {
   };
 }
 
+// ============================================
+// MONITOR RENDER STATUS
+// ============================================
+
 async function monitorRenderLocked(job, isLockLost) {
   validateJob(job);
-
-  if (typeof isLockLost !== 'function') {
-    throw new Error('Render lock status checker is required.');
-  }
+  ensureLockOwned(isLockLost);
 
   if (job.status !== 'Processing') {
     return {
@@ -235,23 +254,23 @@ async function monitorRenderLocked(job, isLockLost) {
     };
   }
 
-  if (isLockLost()) {
-    throw new Error('Render monitoring lock was lost.');
-  }
-
   const renderStatus = await getRenderStatus(
     job.providerTaskId
   );
 
   if (!renderStatus || renderStatus.success !== true) {
-    throw new Error('Could not retrieve render worker status.');
+    throw new Error(
+      'Could not retrieve render worker status.'
+    );
   }
 
-  if (isLockLost()) {
-    throw new Error('Render monitoring lock was lost.');
-  }
+  ensureLockOwned(isLockLost);
 
   const status = normalizeStatus(renderStatus.status);
+
+  // ------------------------------------------
+  // QUEUED / PROCESSING
+  // ------------------------------------------
 
   if (
     status === 'queued' ||
@@ -270,6 +289,8 @@ async function monitorRenderLocked(job, isLockLost) {
       );
     }
 
+    ensureLockOwned(isLockLost);
+
     const updatedJob = await jobQueue.updateJob(
       job.id,
       updates
@@ -284,6 +305,10 @@ async function monitorRenderLocked(job, isLockLost) {
     };
   }
 
+  // ------------------------------------------
+  // FAILED
+  // ------------------------------------------
+
   if (
     status === 'failed' ||
     status === 'error'
@@ -291,6 +316,8 @@ async function monitorRenderLocked(job, isLockLost) {
     const errorMessage =
       renderStatus.error ||
       'The render worker failed to generate the video.';
+
+    ensureLockOwned(isLockLost);
 
     const failedJob = await jobQueue.updateJob(
       job.id,
@@ -309,7 +336,16 @@ async function monitorRenderLocked(job, isLockLost) {
     };
   }
 
-  if (status === 'cancelled' || status === 'canceled') {
+  // ------------------------------------------
+  // CANCELLED
+  // ------------------------------------------
+
+  if (
+    status === 'cancelled' ||
+    status === 'canceled'
+  ) {
+    ensureLockOwned(isLockLost);
+
     const cancelledJob = await jobQueue.updateJob(
       job.id,
       {
@@ -325,14 +361,30 @@ async function monitorRenderLocked(job, isLockLost) {
     };
   }
 
-  if (status === 'completed' || status === 'succeeded') {
-    return saveCompletedRender(job, isLockLost);
+  // ------------------------------------------
+  // COMPLETED
+  // ------------------------------------------
+
+  if (
+    status === 'completed' ||
+    status === 'succeeded'
+  ) {
+    ensureLockOwned(isLockLost);
+
+    return saveCompletedRender(
+      job,
+      isLockLost
+    );
   }
 
   throw new Error(
     `Unknown render worker status: ${renderStatus.status}`
   );
 }
+
+// ============================================
+// PUBLIC MONITOR FUNCTION
+// ============================================
 
 async function monitorRender(jobOrId) {
   const job = typeof jobOrId === 'string'
@@ -354,10 +406,17 @@ async function monitorRender(jobOrId) {
   return withLock(
     `render-${job.id}`,
     async ({ isLockLost }) => {
-      return monitorRenderLocked(job, isLockLost);
+      return monitorRenderLocked(
+        job,
+        isLockLost
+      );
     }
   );
 }
+
+// ============================================
+// EXPORTS
+// ============================================
 
 module.exports = {
   monitorRender,
