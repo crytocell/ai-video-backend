@@ -1,21 +1,22 @@
 
 'use strict';
 
-const { getTable } = require('../config/database');
+const {
+  getTable,
+  TABLES
+} = require('../config/database');
 
 const {
   processNextJob
 } = require('./jobWorker');
 
 const {
-  monitorRenderJob
+  monitorRender
 } = require('./renderStatusMonitor');
 
 const {
   withLock
 } = require('../services/workerLock');
-
-const TABLE_NAME = 'GENERATION_JOBS';
 
 const DEFAULT_MONITOR_LIMIT = 5;
 const MAX_MONITOR_LIMIT = 20;
@@ -24,119 +25,107 @@ const MAX_MONITOR_LIMIT = 20;
 // HELPERS
 // ============================================
 
-function getField(record, field) {
-  return record.fields?.[field] ?? null;
-}
+function normalizeLimit(value) {
+  const parsed = Number(value);
 
-function normalizeLimit(value, fallback = DEFAULT_MONITOR_LIMIT) {
-  const number = Number(value);
-
-  if (!Number.isFinite(number) || number < 1) {
-    return fallback;
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return DEFAULT_MONITOR_LIMIT;
   }
 
   return Math.min(
-    Math.floor(number),
+    Math.floor(parsed),
     MAX_MONITOR_LIMIT
   );
 }
 
+function getJobTable() {
+  return getTable(TABLES.GENERATION_JOBS);
+}
+
+function formatRenderJob(record) {
+  const fields = record.fields || {};
+
+  return {
+    id: record.id,
+    userId: fields.UserId || null,
+    projectId: fields.ProjectId || null,
+    sceneId: fields.SceneId || null,
+    jobType: fields.JobType || null,
+    provider: fields.Provider || null,
+    providerTaskId: fields.ProviderTaskId || null,
+    model: fields.Model || null,
+    status: fields.Status || null,
+    progress: Number(fields.Progress) || 0,
+    workerHeartbeatAt: fields.WorkerHeartbeatAt || null,
+    createdAt: fields.CreatedAt || null
+  };
+}
+
 // ============================================
-// GET ACTIVE RENDER JOBS
+// FIND ACTIVE RENDER JOBS
 // ============================================
 
 async function getProcessingRenderJobs(limit = DEFAULT_MONITOR_LIMIT) {
-  const safeLimit = normalizeLimit(limit);
+  const maxRecords = normalizeLimit(limit);
 
-  const table = getTable(TABLE_NAME);
+  const table = getJobTable();
 
   const records = await table.select({
     filterByFormula:
       "AND({Status}='Processing',{JobType}='render',{ProviderTaskId}!='')",
 
-    // Oldest heartbeat first: renders not checked recently
-    // are monitored before recently checked renders.
+    maxRecords,
+
     sort: [
       {
         field: 'WorkerHeartbeatAt',
         direction: 'asc'
       }
-    ],
-
-    maxRecords: safeLimit
+    ]
   }).all();
 
-  return records.map(record => ({
-    id: record.id,
-    userId: getField(record, 'UserId'),
-    projectId: getField(record, 'ProjectId'),
-    provider: getField(record, 'Provider'),
-    providerTaskId: getField(record, 'ProviderTaskId'),
-    status: getField(record, 'Status'),
-    progress: Number(getField(record, 'Progress') || 0),
-    workerHeartbeatAt: getField(record, 'WorkerHeartbeatAt'),
-    createdAt:
-      getField(record, 'CreatedAt') ||
-      record._rawJson?.createdTime ||
-      null
-  }));
+  return records.map(formatRenderJob);
 }
 
 // ============================================
 // MONITOR ACTIVE RENDERS
 // ============================================
 
-async function monitorActiveRenders(options = {}) {
-  const limit = normalizeLimit(
-    options.limit,
-    DEFAULT_MONITOR_LIMIT
-  );
-
-  const isLockLost =
-    typeof options.isLockLost === 'function'
-      ? options.isLockLost
-      : () => false;
-
+async function monitorActiveRenders(limit = DEFAULT_MONITOR_LIMIT) {
   const jobs = await getProcessingRenderJobs(limit);
 
   const results = [];
   const errors = [];
 
   for (const job of jobs) {
-    if (isLockLost()) {
-      errors.push({
-        jobId: job.id,
-        error: 'Scheduler lock was lost. Remaining renders were skipped.'
-      });
-
-      break;
-    }
-
     try {
-      const result = await monitorRenderJob(job.id);
+      const result = await monitorRender(job.id);
 
       results.push({
         jobId: job.id,
         ...result
       });
-
     } catch (error) {
-      console.error(
-        `[WorkerScheduler] Render monitor failed for ${job.id}:`,
-        error.message
-      );
+      const message =
+        error.message || 'Render monitoring failed.';
 
       errors.push({
         jobId: job.id,
-        error: error.message
+        error: message
       });
+
+      console.error(
+        `[WorkerScheduler] Render ${job.id}:`,
+        message
+      );
     }
   }
 
   return {
-    checked: results.length,
-    errors,
-    results
+    success: errors.length === 0,
+    checked: jobs.length,
+    results,
+    errors
   };
 }
 
@@ -146,77 +135,87 @@ async function monitorActiveRenders(options = {}) {
 
 async function runWorkerCycle(options = {}) {
   const monitorLimit = normalizeLimit(
-    options.monitorLimit,
-    DEFAULT_MONITOR_LIMIT
+    options.monitorLimit
   );
+
+  const startedAt = new Date().toISOString();
 
   const lockResult = await withLock(
     'global-worker-scheduler',
-
     async ({ isLockLost }) => {
       const errors = [];
 
       let queuedJob = null;
-      let renderChecks = {
-        checked: 0,
-        errors: [],
-        results: []
-      };
+      let renderChecks = null;
 
-      // ======================================
-      // PROCESS ONE QUEUED JOB
-      // ======================================
+      // ----------------------------------------
+      // 1. Process one queued job
+      // ----------------------------------------
 
-      if (!isLockLost()) {
-        try {
-          queuedJob = await processNextJob();
-
-        } catch (error) {
-          console.error(
-            '[WorkerScheduler] Queued job processing failed:',
-            error.message
-          );
-
-          errors.push({
-            stage: 'queued-job',
-            error: error.message
-          });
-        }
+      if (isLockLost()) {
+        return {
+          success: false,
+          skipped: true,
+          reason: 'Scheduler lock was lost.'
+        };
       }
 
-      // ======================================
-      // MONITOR ACTIVE RENDERS
-      // ======================================
+      try {
+        queuedJob = await processNextJob();
+      } catch (error) {
+        errors.push({
+          stage: 'queue',
+          error: error.message
+        });
 
-      if (!isLockLost()) {
-        try {
-          renderChecks = await monitorActiveRenders({
-            limit: monitorLimit,
-            isLockLost
-          });
-
-          errors.push(
-            ...renderChecks.errors.map(item => ({
-              stage: 'render-monitor',
-              ...item
-            }))
-          );
-
-        } catch (error) {
-          console.error(
-            '[WorkerScheduler] Render monitoring failed:',
-            error.message
-          );
-
-          errors.push({
-            stage: 'render-monitor',
-            error: error.message
-          });
-        }
+        console.error(
+          '[WorkerScheduler] Queue processing:',
+          error.message
+        );
       }
+
+      // ----------------------------------------
+      // 2. Monitor active renders
+      // ----------------------------------------
+
+      if (isLockLost()) {
+        return {
+          success: false,
+          skipped: true,
+          reason: 'Scheduler lock was lost.',
+          queuedJob,
+          errors
+        };
+      }
+
+      try {
+        renderChecks = await monitorActiveRenders(
+          monitorLimit
+        );
+
+        if (!renderChecks.success) {
+          errors.push(...renderChecks.errors);
+        }
+      } catch (error) {
+        errors.push({
+          stage: 'render-monitor',
+          error: error.message
+        });
+
+        console.error(
+          '[WorkerScheduler] Render monitoring:',
+          error.message
+        );
+      }
+
+      // ----------------------------------------
+      // 3. Return cycle results
+      // ----------------------------------------
 
       return {
         success: errors.length === 0,
+        startedAt,
+        completedAt: new Date().toISOString(),
         queuedJob,
         renderChecks,
         errors
@@ -224,20 +223,21 @@ async function runWorkerCycle(options = {}) {
     }
   );
 
-  // Another scheduler instance owns the lock.
-  if (!lockResult.acquired) {
+  if (!lockResult || !lockResult.acquired) {
     return {
       success: true,
       skipped: true,
-      message: 'Another worker cycle is already running.'
+      reason: 'Another scheduler instance owns the lock.',
+      startedAt,
+      completedAt: new Date().toISOString()
     };
   }
 
   if (lockResult.lockLost) {
     return {
       success: false,
-      lockLost: true,
-      message: 'The scheduler lost its lock during execution.',
+      skipped: true,
+      reason: 'Scheduler lock was lost.',
       result: lockResult.result || null
     };
   }
