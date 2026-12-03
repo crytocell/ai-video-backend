@@ -7,7 +7,9 @@ const { getStore } = require('@netlify/blobs');
 const STORE_NAME = 'flow-ai-worker-locks';
 
 const LOCK_TTL_MS = 3 * 60 * 1000;
-const HEARTBEAT_INTERVAL_MS = 45 * 1000;
+const LOCK_HEARTBEAT_MS = 45 * 1000;
+
+const LOCK_PREFIX = 'locks/';
 
 let storeInstance = null;
 
@@ -21,223 +23,362 @@ function getLockStore() {
   return storeInstance;
 }
 
-function normalizeName(name) {
-  if (typeof name !== 'string' || !name.trim()) {
-    throw new Error('Lock name is required.');
+function normalizeLockName(name) {
+  const normalized = String(name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+
+  if (!normalized) {
+    throw new Error('A valid lock name is required.');
   }
 
-  return name.trim().replace(/[^a-zA-Z0-9_-]/g, '-');
+  return normalized;
 }
 
 function getLockKey(name) {
-  return `locks/${normalizeName(name)}.json`;
+  return `${LOCK_PREFIX}${normalizeLockName(name)}.json`;
+}
+
+function createOwnerToken() {
+  return crypto.randomUUID();
+}
+
+function isValidLock(lock) {
+  return Boolean(
+    lock &&
+    typeof lock === 'object' &&
+    lock.name &&
+    lock.key &&
+    lock.ownerToken
+  );
+}
+
+function isExpired(lock) {
+  return (
+    !lock ||
+    !Number.isFinite(Number(lock.expiresAt)) ||
+    Number(lock.expiresAt) <= Date.now()
+  );
 }
 
 async function readLock(key) {
   const store = getLockStore();
 
-  const lock = await store.get(key, {
-    type: 'json'
+  const entry = await store.getWithMetadata(key, {
+    type: 'json',
+    consistency: 'strong'
   });
 
-  return lock || null;
+  if (!entry) {
+    return null;
+  }
+
+  return {
+    data: entry.data,
+    etag: entry.etag
+  };
 }
 
-// ============================================
-// ACQUIRE LOCK
-// ============================================
+function validateConditionalWrite(result) {
+  if (
+    !result ||
+    result.modified !== true ||
+    !result.etag
+  ) {
+    return false;
+  }
+
+  return true;
+}
 
 async function acquireLock(name) {
-  const key = getLockKey(name);
+  const normalizedName = normalizeLockName(name);
+  const key = getLockKey(normalizedName);
+
   const store = getLockStore();
 
-  const existing = await readLock(key);
   const now = Date.now();
 
-  if (
-    existing &&
-    existing.expiresAt &&
-    existing.expiresAt > now
-  ) {
+  const lock = {
+    name: normalizedName,
+    key,
+    ownerToken: createOwnerToken(),
+    createdAt: now,
+    updatedAt: now,
+    expiresAt: now + LOCK_TTL_MS
+  };
+
+  // First try to create the lock only if it does not exist.
+  const created = await store.setJSON(
+    key,
+    lock,
+    {
+      onlyIfNew: true
+    }
+  );
+
+  if (validateConditionalWrite(created)) {
+    lock.etag = created.etag;
+
     return {
-      acquired: false,
-      reason: 'LOCK_ALREADY_HELD',
-      name
+      acquired: true,
+      lock
     };
   }
 
-  const ownerToken = crypto.randomUUID();
+  // An existing lock may be expired. Read its current ETag.
+  const existing = await readLock(key);
 
-  const lock = {
-    name,
+  if (!existing || !existing.data || !existing.etag) {
+    return {
+      acquired: false,
+      reason: 'LOCK_ALREADY_HELD'
+    };
+  }
+
+  if (!isExpired(existing.data)) {
+    return {
+      acquired: false,
+      reason: 'LOCK_ALREADY_HELD',
+      expiresAt: existing.data.expiresAt
+    };
+  }
+
+  // Replace an expired lock only if its ETag has not changed.
+  const replaced = await store.setJSON(
     key,
-    ownerToken,
-    acquiredAt: now,
-    heartbeatAt: now,
-    expiresAt: now + LOCK_TTL_MS
-  };
-
-  await store.set(key, JSON.stringify(lock), {
-    metadata: {
-      name,
-      ownerToken
+    lock,
+    {
+      onlyIfMatch: existing.etag
     }
-  });
+  );
+
+  if (!validateConditionalWrite(replaced)) {
+    return {
+      acquired: false,
+      reason: 'LOCK_ACQUISITION_CONFLICT'
+    };
+  }
+
+  lock.etag = replaced.etag;
 
   return {
     acquired: true,
-    name,
-    key,
-    ownerToken,
-    etag: null
+    lock
   };
 }
-
-// ============================================
-// RENEW LOCK
-// ============================================
 
 async function renewLock(lock) {
-  if (!lock || !lock.key || !lock.ownerToken) {
+  if (!isValidLock(lock)) {
     return false;
   }
 
   const store = getLockStore();
-  const existing = await readLock(lock.key);
 
-  if (
-    !existing ||
-    existing.ownerToken !== lock.ownerToken
-  ) {
+  try {
+    const current = await readLock(lock.key);
+
+    if (!current || !current.data || !current.etag) {
+      return false;
+    }
+
+    if (
+      current.data.ownerToken !== lock.ownerToken ||
+      current.data.name !== lock.name
+    ) {
+      return false;
+    }
+
+    if (isExpired(current.data)) {
+      return false;
+    }
+
+    const now = Date.now();
+
+    const renewed = {
+      ...current.data,
+      updatedAt: now,
+      expiresAt: now + LOCK_TTL_MS
+    };
+
+    const result = await store.setJSON(
+      lock.key,
+      renewed,
+      {
+        onlyIfMatch: current.etag
+      }
+    );
+
+    if (!validateConditionalWrite(result)) {
+      return false;
+    }
+
+    lock.etag = result.etag;
+    lock.expiresAt = renewed.expiresAt;
+    lock.updatedAt = renewed.updatedAt;
+
+    return true;
+  } catch (error) {
     return false;
   }
-
-  const now = Date.now();
-
-  const renewed = {
-    ...existing,
-    heartbeatAt: now,
-    expiresAt: now + LOCK_TTL_MS
-  };
-
-  await store.set(lock.key, JSON.stringify(renewed), {
-    metadata: {
-      name: lock.name,
-      ownerToken: lock.ownerToken
-    }
-  });
-
-  return true;
 }
-
-// ============================================
-// RELEASE LOCK
-// ============================================
 
 async function releaseLock(lock) {
-  if (!lock || !lock.key || !lock.ownerToken) {
+  if (!isValidLock(lock)) {
     return false;
   }
 
   const store = getLockStore();
-  const existing = await readLock(lock.key);
 
-  if (
-    !existing ||
-    existing.ownerToken !== lock.ownerToken
-  ) {
+  try {
+    const current = await readLock(lock.key);
+
+    if (!current || !current.data || !current.etag) {
+      return false;
+    }
+
+    if (
+      current.data.ownerToken !== lock.ownerToken ||
+      current.data.name !== lock.name
+    ) {
+      return false;
+    }
+
+    // Use a conditional expired tombstone instead of delete().
+    // This prevents deleting a newer owner's lock after a race.
+    const now = Date.now();
+
+    const released = {
+      name: lock.name,
+      ownerToken: '',
+      createdAt: now,
+      updatedAt: now,
+      expiresAt: 0,
+      released: true
+    };
+
+    const result = await store.setJSON(
+      lock.key,
+      released,
+      {
+        onlyIfMatch: current.etag
+      }
+    );
+
+    return validateConditionalWrite(result);
+  } catch (error) {
     return false;
   }
-
-  await store.delete(lock.key);
-
-  return true;
 }
-
-// ============================================
-// RUN TASK WITH LOCK
-// ============================================
 
 async function withLock(name, task) {
   if (typeof task !== 'function') {
     throw new Error('Lock task must be a function.');
   }
 
-  const lock = await acquireLock(name);
+  const acquisition = await acquireLock(name);
 
-  if (!lock.acquired) {
+  if (!acquisition.acquired) {
     return {
       acquired: false,
-      reason: lock.reason || 'LOCK_NOT_ACQUIRED'
+      reason: acquisition.reason || 'LOCK_ALREADY_HELD'
     };
   }
 
+  const lock = acquisition.lock;
+
   let lockLost = false;
-  let renewing = false;
+  let heartbeatRunning = false;
+  let heartbeatPromise = Promise.resolve();
 
-  const heartbeat = setInterval(async () => {
-    if (renewing || lockLost) return;
+  const isLockLost = () => lockLost;
 
-    renewing = true;
-
-    try {
-      const renewed = await renewLock(lock);
-
-      if (!renewed) {
-        lockLost = true;
-      }
-    } catch (error) {
-      console.error(
-        '[WorkerLock] Heartbeat failed:',
-        error.message
-      );
-
-      lockLost = true;
-    } finally {
-      renewing = false;
+  const heartbeat = async () => {
+    if (heartbeatRunning || lockLost) {
+      return;
     }
-  }, HEARTBEAT_INTERVAL_MS);
 
-  if (typeof heartbeat.unref === 'function') {
-    heartbeat.unref();
+    heartbeatRunning = true;
+
+    heartbeatPromise = (async () => {
+      try {
+        const renewed = await renewLock(lock);
+
+        if (!renewed) {
+          lockLost = true;
+        }
+      } catch (error) {
+        lockLost = true;
+      } finally {
+        heartbeatRunning = false;
+      }
+    })();
+
+    await heartbeatPromise;
+  };
+
+  const timer = setInterval(() => {
+    heartbeat().catch(() => {
+      lockLost = true;
+    });
+  }, LOCK_HEARTBEAT_MS);
+
+  if (typeof timer.unref === 'function') {
+    timer.unref();
   }
 
   let result;
+  let taskError = null;
 
   try {
     result = await task({
       lock,
-      isLockLost: () => lockLost
+      isLockLost
     });
+
+    if (lockLost) {
+      throw new Error(
+        `Lock was lost while executing task: ${lock.name}`
+      );
+    }
 
     return {
       acquired: true,
-      lockLost,
+      lockLost: false,
       result
     };
+  } catch (error) {
+    taskError = error;
+    throw error;
   } finally {
-    clearInterval(heartbeat);
+    clearInterval(timer);
 
-    try {
-      await releaseLock(lock);
-    } catch (error) {
-      console.error(
-        '[WorkerLock] Release failed:',
-        error.message
-      );
+    // Do not release while a heartbeat renewal is still running.
+    await heartbeatPromise;
+
+    if (!lockLost) {
+      const released = await releaseLock(lock);
+
+      if (!released) {
+        lockLost = true;
+      }
+    }
+
+    if (taskError) {
+      // Preserve the original task error.
     }
   }
 }
 
-// ============================================
-// EXPORTS
-// ============================================
-
 module.exports = {
   STORE_NAME,
   LOCK_TTL_MS,
-  HEARTBEAT_INTERVAL_MS,
-
+  LOCK_HEARTBEAT_MS,
+  normalizeLockName,
+  getLockKey,
   acquireLock,
   renewLock,
   releaseLock,
