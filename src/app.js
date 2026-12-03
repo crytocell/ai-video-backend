@@ -9,17 +9,22 @@ const rateLimit = require('express-rate-limit');
 const env = require('./config/env');
 const { checkDatabase } = require('./config/database');
 
+// ============================================
+// ROUTES
+// ============================================
+
 const authRoutes = require('./routes/authRoutes');
 const projectRoutes = require('./routes/projectRoutes');
 const characterRoutes = require('./routes/characterRoutes');
-const sceneRoutes = require('./routes/sceneRoutes');
-const assetRoutes = require('./routes/assetRoutes');
-const mediaRoutes = require('./routes/mediaRoutes');
-const mediaRetrievalRoutes = require('./routes/mediaRetrievalRoutes');
+const scriptRoutes = require('./routes/scriptRoutes');
 const videoRoutes = require('./routes/videoRoutes');
 const voiceRoutes = require('./routes/voiceRoutes');
 const gpuRoutes = require('./routes/gpuRoutes');
 const adminRoutes = require('./routes/adminRoutes');
+
+// ============================================
+// ERROR HANDLERS
+// ============================================
 
 const {
   notFound,
@@ -27,7 +32,7 @@ const {
 } = require('./middleware/errorHandler');
 
 // ============================================
-// INITIALIZE APPLICATION
+// APP INITIALIZATION
 // ============================================
 
 const app = express();
@@ -35,274 +40,159 @@ const app = express();
 app.set('trust proxy', 1);
 
 // ============================================
-// SECURITY HEADERS
-// ============================================
-
-app.use(
-  helmet({
-    crossOriginResourcePolicy: {
-      policy: 'cross-origin'
-    }
-  })
-);
-
-// ============================================
-// CORS
+// CORS CONFIGURATION
 // ============================================
 
 const allowedOrigins = [
   process.env.APP_URL,
   'http://localhost:8888',
   'http://localhost:3000',
-  'http://localhost:7700'
+  'http://localhost:7700',
+  'http://127.0.0.1:8888',
+  'http://127.0.0.1:3000',
+  'http://127.0.0.1:7700'
 ].filter(Boolean);
 
-app.use(
-  cors({
-    origin(origin, callback) {
-      // Allow server-to-server requests and native clients
-      // that do not send an Origin header.
-      if (!origin) {
-        return callback(null, true);
-      }
+app.use(cors({
+  origin(origin, callback) {
+    // Allow server-to-server and local non-browser requests.
+    if (!origin) {
+      return callback(null, true);
+    }
 
-      if (
-        allowedOrigins.includes(origin) ||
-        env.NODE_ENV === 'development'
-      ) {
-        return callback(null, true);
-      }
+    if (allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
 
-      return callback(
-        new Error('Origin not allowed by CORS.')
-      );
-    },
+    return callback(
+      new Error('Origin not allowed by CORS.')
+    );
+  },
 
-    methods: [
-      'GET',
-      'POST',
-      'PUT',
-      'PATCH',
-      'DELETE',
-      'OPTIONS'
-    ],
+  methods: [
+    'GET',
+    'POST',
+    'PUT',
+    'PATCH',
+    'DELETE',
+    'OPTIONS'
+  ],
 
-    allowedHeaders: [
-      'Content-Type',
-      'Authorization',
-      'X-Requested-With',
-      'X-Worker-Secret'
-    ],
+  allowedHeaders: [
+    'Content-Type',
+    'Authorization',
+    'X-Requested-With',
+    'X-Worker-Secret'
+  ],
 
-    credentials: true,
-    optionsSuccessStatus: 204
-  })
-);
+  credentials: true,
+  optionsSuccessStatus: 204
+}));
 
 // ============================================
-// REQUEST PARSERS
+// SECURITY
 // ============================================
 
-app.use(
-  express.json({
-    limit: '2mb'
-  })
-);
-
-app.use(
-  express.urlencoded({
-    extended: true,
-    limit: '2mb'
-  })
-);
+app.use(helmet({
+  crossOriginResourcePolicy: {
+    policy: 'cross-origin'
+  }
+}));
 
 // ============================================
-// API RATE LIMITING
+// BODY PARSING
+// ============================================
+
+app.use(express.json({
+  limit: '2mb'
+}));
+
+app.use(express.urlencoded({
+  extended: true,
+  limit: '2mb'
+}));
+
+// ============================================
+// GENERAL API RATE LIMIT
 // ============================================
 
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 200,
-  standardHeaders: 'draft-8',
+  standardHeaders: true,
   legacyHeaders: false,
+
   message: {
     success: false,
     message: 'Too many requests. Please try again later.'
   }
 });
 
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 15,
-  standardHeaders: 'draft-8',
-  legacyHeaders: false,
-  message: {
-    success: false,
-    message: 'Too many authentication attempts. Please try again later.'
-  }
-});
-
 app.use('/api', apiLimiter);
 
 // ============================================
-// ROOT ENDPOINT
+// ROOT
 // ============================================
 
 app.get('/', (req, res) => {
   res.status(200).json({
     success: true,
-    application: 'Flow AI Studio',
-    status: 'running',
-    version: '1.0.0'
+    name: 'Flow AI Studio API',
+    version: '1.0.0',
+    status: 'Running'
   });
 });
 
 // ============================================
-// HEALTH ENDPOINTS
+// HEALTH CHECK
 // ============================================
 
 app.get('/api/health', (req, res) => {
   res.status(200).json({
     success: true,
-    application: 'Flow AI Studio',
-    status: 'running',
-    version: '1.0.0',
+    status: 'healthy',
+    service: 'Flow AI Studio API',
     timestamp: new Date().toISOString()
   });
 });
 
-app.get('/api/health/database', async (req, res) => {
+// ============================================
+// DATABASE HEALTH CHECK
+// ============================================
+
+app.get('/api/health/database', async (req, res, next) => {
   try {
-    const result = await checkDatabase();
+    await checkDatabase();
 
-    if (!result.success) {
-      return res.status(503).json({
-        success: false,
-        database: 'Airtable',
-        status: 'disconnected',
-        message: 'Database connection failed.'
-      });
-    }
-
-    return res.status(200).json({
+    res.status(200).json({
       success: true,
-      database: 'Airtable',
-      status: 'connected'
+      database: 'connected',
+      timestamp: new Date().toISOString()
     });
-
   } catch (error) {
-    console.error(
-      '[HealthCheck] Database check failed:',
-      error.message
-    );
-
-    return res.status(503).json({
-      success: false,
-      database: 'Airtable',
-      status: 'disconnected'
-    });
+    next(error);
   }
 });
 
 // ============================================
-// AUTHENTICATION ROUTES
+// API ROUTES
 // ============================================
 
-app.use(
-  '/api/auth',
-  authLimiter,
-  authRoutes
-);
+app.use('/api/auth', authRoutes);
 
-// ============================================
-// PROJECT ROUTES
-// ============================================
+app.use('/api/projects', projectRoutes);
 
-app.use(
-  '/api/projects',
-  projectRoutes
-);
+app.use('/api/characters', characterRoutes);
 
-// ============================================
-// CHARACTER ROUTES
-// ============================================
+app.use('/api/scripts', scriptRoutes);
 
-app.use(
-  '/api/characters',
-  characterRoutes
-);
+app.use('/api/videos', videoRoutes);
 
-// ============================================
-// SCENE ROUTES
-// ============================================
+app.use('/api/voices', voiceRoutes);
 
-app.use(
-  '/api/scenes',
-  sceneRoutes
-);
+app.use('/api/gpu', gpuRoutes);
 
-// ============================================
-// GENERATED ASSET ROUTES
-// ============================================
-
-app.use(
-  '/api/assets',
-  assetRoutes
-);
-
-// ============================================
-// MEDIA UPLOAD ROUTES
-// ============================================
-
-app.use(
-  '/api/media',
-  mediaRoutes
-);
-
-// ============================================
-// MEDIA RETRIEVAL ROUTES
-// ============================================
-
-app.use(
-  '/api/media',
-  mediaRetrievalRoutes
-);
-
-// ============================================
-// VIDEO GENERATION ROUTES
-// ============================================
-
-app.use(
-  '/api/videos',
-  videoRoutes
-);
-
-// ============================================
-// VOICE GENERATION ROUTES
-// ============================================
-
-app.use(
-  '/api/voices',
-  voiceRoutes
-);
-
-// ============================================
-// GPU PROVIDER ROUTES
-// ============================================
-
-app.use(
-  '/api/gpu',
-  gpuRoutes
-);
-
-// ============================================
-// ADMIN ROUTES
-// ============================================
-
-app.use(
-  '/api/admin',
-  adminRoutes
-);
+app.use('/api/admin', adminRoutes);
 
 // ============================================
 // 404 HANDLER
