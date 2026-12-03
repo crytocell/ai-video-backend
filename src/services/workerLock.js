@@ -9,6 +9,10 @@ const STORE_NAME = 'flow-ai-media';
 const LOCK_DURATION_MS = 5 * 60 * 1000;
 const LOCK_HEARTBEAT_MS = 60 * 1000;
 
+// ============================================
+// LOCK STORAGE
+// ============================================
+
 function getLockStore() {
   const siteID = String(
     process.env.NETLIFY_SITE_ID || ''
@@ -32,13 +36,19 @@ function getLockStore() {
   });
 }
 
+// ============================================
+// LOCK VALIDATION
+// ============================================
+
 function validateLockName(name) {
   if (
     typeof name !== 'string' ||
     !name.trim() ||
     name.length > 500
   ) {
-    throw new Error('A valid lock name is required.');
+    throw new Error(
+      'A valid lock name is required.'
+    );
   }
 }
 
@@ -52,6 +62,10 @@ function getLockKey(name) {
 
   return `worker-locks/${hash}.json`;
 }
+
+// ============================================
+// ACQUIRE LOCK
+// ============================================
 
 async function acquireLock(name) {
   validateLockName(name);
@@ -78,6 +92,7 @@ async function acquireLock(name) {
     }
   );
 
+  // No existing lock: attempt atomic creation.
   if (!current) {
     const created = await store.setJSON(
       key,
@@ -102,6 +117,7 @@ async function acquireLock(name) {
 
   const currentLock = current.data;
 
+  // Existing lock has not expired.
   if (
     currentLock &&
     Number(currentLock.expiresAt) > Date.now()
@@ -112,6 +128,15 @@ async function acquireLock(name) {
     };
   }
 
+  // Cannot safely replace a lock without its ETag.
+  if (!current.etag) {
+    return {
+      acquired: false,
+      reason: 'LOCK_ACQUISITION_CONFLICT'
+    };
+  }
+
+  // Replace expired lock using compare-and-swap.
   const replaced = await store.setJSON(
     key,
     lock,
@@ -132,6 +157,10 @@ async function acquireLock(name) {
     lock
   };
 }
+
+// ============================================
+// RENEW LOCK
+// ============================================
 
 async function renewLock(lock) {
   if (
@@ -157,7 +186,8 @@ async function renewLock(lock) {
     !current ||
     !current.data ||
     current.data.owner !== lock.owner ||
-    Number(current.data.expiresAt) <= Date.now()
+    Number(current.data.expiresAt) <= Date.now() ||
+    !current.etag
   ) {
     return false;
   }
@@ -188,6 +218,10 @@ async function renewLock(lock) {
   return true;
 }
 
+// ============================================
+// RELEASE LOCK
+// ============================================
+
 async function releaseLock(lock) {
   if (
     !lock ||
@@ -208,10 +242,12 @@ async function releaseLock(lock) {
     }
   );
 
+  // Never release a lock owned by another worker.
   if (
     !current ||
     !current.data ||
-    current.data.owner !== lock.owner
+    current.data.owner !== lock.owner ||
+    !current.etag
   ) {
     return false;
   }
@@ -235,11 +271,17 @@ async function releaseLock(lock) {
   );
 }
 
+// ============================================
+// EXECUTE TASK WITH LOCK
+// ============================================
+
 async function withLock(name, task) {
   validateLockName(name);
 
   if (typeof task !== 'function') {
-    throw new Error('Lock task must be a function.');
+    throw new Error(
+      'Lock task must be a function.'
+    );
   }
 
   const acquisition = await acquireLock(name);
@@ -248,7 +290,8 @@ async function withLock(name, task) {
     return {
       acquired: false,
       skipped: true,
-      reason: acquisition.reason || 'LOCK_ALREADY_HELD'
+      reason:
+        acquisition.reason || 'LOCK_ALREADY_HELD'
     };
   }
 
@@ -256,9 +299,15 @@ async function withLock(name, task) {
 
   let lockLost = false;
   let heartbeatRunning = false;
+  let taskFailed = false;
+
   let heartbeatPromise = Promise.resolve();
 
   const isLockLost = () => lockLost;
+
+  // ==========================================
+  // HEARTBEAT
+  // ==========================================
 
   const heartbeat = async () => {
     if (heartbeatRunning || lockLost) {
@@ -273,6 +322,10 @@ async function withLock(name, task) {
 
         if (!renewed) {
           lockLost = true;
+
+          console.error(
+            `[WorkerLock] Lock ownership lost: ${lock.name}`
+          );
         }
       } catch (error) {
         lockLost = true;
@@ -290,14 +343,23 @@ async function withLock(name, task) {
   };
 
   const timer = setInterval(() => {
-    heartbeat().catch(() => {
+    heartbeat().catch(error => {
       lockLost = true;
+
+      console.error(
+        '[WorkerLock] Heartbeat error:',
+        error.message
+      );
     });
   }, LOCK_HEARTBEAT_MS);
 
   if (typeof timer.unref === 'function') {
     timer.unref();
   }
+
+  // ==========================================
+  // TASK EXECUTION
+  // ==========================================
 
   try {
     const result = await task({
@@ -312,16 +374,43 @@ async function withLock(name, task) {
     }
 
     return result;
+  } catch (error) {
+    taskFailed = true;
+    throw error;
   } finally {
     clearInterval(timer);
 
+    // Wait for any heartbeat already in progress.
     await heartbeatPromise;
 
-    if (!lockLost) {
-      await releaseLock(lock);
+    // Always attempt release.
+    // releaseLock verifies ownership before changing
+    // anything, even if this worker lost its lock.
+    try {
+      const released = await releaseLock(lock);
+
+      if (!released) {
+        console.warn(
+          `[WorkerLock] Lock was not released: ${lock.name}`
+        );
+      }
+    } catch (releaseError) {
+      console.error(
+        '[WorkerLock] Release failed:',
+        releaseError.message
+      );
+
+      // Do not hide the original task error.
+      if (!taskFailed) {
+        throw releaseError;
+      }
     }
   }
 }
+
+// ============================================
+// EXPORTS
+// ============================================
 
 module.exports = {
   LOCK_DURATION_MS,
