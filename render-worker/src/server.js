@@ -9,7 +9,8 @@ const { getStore } = require('@netlify/blobs');
 const {
   createJob,
   getJob,
-  updateJob
+  updateJob,
+  getRecoverableJobs
 } = require('./jobStore');
 
 const {
@@ -21,6 +22,9 @@ const app = express();
 
 const PORT = Number(process.env.PORT) || 10000;
 const MEDIA_STORE = 'flow-ai-media';
+
+// Prevent duplicate execution inside this process.
+const activeTasks = new Set();
 
 app.disable('x-powered-by');
 
@@ -107,6 +111,12 @@ function validateTaskId(taskId) {
 }
 
 async function executeRender(taskId, payload) {
+  if (activeTasks.has(taskId)) {
+    return null;
+  }
+
+  activeTasks.add(taskId);
+
   try {
     await updateJob(taskId, {
       status: 'Processing',
@@ -152,6 +162,8 @@ async function executeRender(taskId, payload) {
       error: null
     });
 
+    console.log(`[Render ${taskId}] Completed.`);
+
     return result;
   } catch (error) {
     console.error(
@@ -174,6 +186,48 @@ async function executeRender(taskId, payload) {
     }
 
     return null;
+  } finally {
+    activeTasks.delete(taskId);
+  }
+}
+
+// Recover unfinished tasks after a restart.
+async function recoverPendingRenders() {
+  try {
+    const jobs = await getRecoverableJobs();
+
+    console.log(
+      `[Recovery] Found ${jobs.length} unfinished render task(s).`
+    );
+
+    for (const job of jobs) {
+      if (
+        !job ||
+        !validateTaskId(job.taskId) ||
+        !job.payload
+      ) {
+        continue;
+      }
+
+      console.log(
+        `[Recovery] Resuming render ${job.taskId}.`
+      );
+
+      executeRender(
+        job.taskId,
+        job.payload
+      ).catch((error) => {
+        console.error(
+          `[Recovery ${job.taskId}]`,
+          error.message
+        );
+      });
+    }
+  } catch (error) {
+    console.error(
+      '[Recovery] Could not recover render jobs:',
+      error.message
+    );
   }
 }
 
@@ -182,7 +236,8 @@ app.get('/health', (req, res) => {
   res.status(200).json({
     success: true,
     service: 'flow-ai-render-worker',
-    status: 'running'
+    status: 'running',
+    activeTasks: activeTasks.size
   });
 });
 
@@ -210,7 +265,6 @@ app.post(
 
       await createJob(taskId, payload);
 
-      // Start rendering without holding the HTTP request open.
       executeRender(taskId, payload).catch((error) => {
         console.error(
           `[Render ${taskId}] Unexpected execution error:`,
@@ -314,7 +368,10 @@ app.get(
         });
       }
 
-      if (job.status !== 'Completed' || !job.storageKey) {
+      if (
+        job.status !== 'Completed' ||
+        !job.storageKey
+      ) {
         return res.status(409).json({
           success: false,
           message: 'The rendered video is not ready.'
@@ -359,25 +416,13 @@ app.get(
         });
       }
 
-      res.setHeader(
-        'Content-Type',
-        'video/mp4'
-      );
-
-      res.setHeader(
-        'Content-Length',
-        buffer.length
-      );
-
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Length', buffer.length);
       res.setHeader(
         'Content-Disposition',
         `attachment; filename="${taskId}.mp4"`
       );
-
-      res.setHeader(
-        'Cache-Control',
-        'private, no-store'
-      );
+      res.setHeader('Cache-Control', 'private, no-store');
 
       return res.status(200).send(buffer);
     } catch (error) {
@@ -408,8 +453,17 @@ app.use((error, req, res, next) => {
   });
 });
 
-app.listen(PORT, '0.0.0.0', () => {
+const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(
     `Flow AI Render Worker listening on port ${PORT}`
   );
+
+  recoverPendingRenders();
 });
+
+module.exports = {
+  app,
+  server,
+  executeRender,
+  recoverPendingRenders
+};
