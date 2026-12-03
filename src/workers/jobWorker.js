@@ -3,160 +3,212 @@
 
 const jobQueue = require('../services/jobQueue');
 const mediaService = require('../services/mediaService');
+const assetService = require('../services/assetService');
 const lipSync = require('../services/lipSync');
 const videoRendering = require('../services/videoRendering');
 
-const { processVideoJob } = require('../services/videoGeneration');
-const { processVoiceJob } = require('./voiceJobProcessor');
-const { withLock } = require('../services/workerLock');
+const {
+  processVideoJob
+} = require('../services/videoGeneration');
 
-const MAX_ATTEMPTS = 3;
+const {
+  processVoiceJob
+} = require('./voiceJobProcessor');
 
-function getPayload(job) {
-  return job.payload || {};
+const {
+  withLock
+} = require('../services/workerLock');
+
+function parsePayload(value) {
+  if (!value) return {};
+
+  if (typeof value === 'object') {
+    return value;
+  }
+
+  try {
+    return JSON.parse(value);
+  } catch {
+    return {};
+  }
 }
 
 function isPending(result) {
   if (!result) return false;
 
+  const status = String(result.status || '').toLowerCase();
+
   return (
     result.pending === true ||
     result.asynchronous === true ||
-    ['Queued', 'Processing', 'Pending', 'Running'].includes(
-      result.status
-    )
+    Boolean(result.providerTaskId || result.taskId) ||
+    [
+      'queued',
+      'processing',
+      'pending',
+      'running',
+      'submitted'
+    ].includes(status)
   );
 }
 
-async function processVideo(job) {
-  return processVideoJob(job.id);
+function getTaskId(result) {
+  return (
+    result?.providerTaskId ||
+    result?.taskId ||
+    result?.task_id ||
+    null
+  );
 }
 
-async function processVoice(job) {
-  return processVoiceJob({
-    userId: job.userId,
-    inputPayload: getPayload(job)
-  });
-}
+async function processLipSync(job, payload) {
+  const {
+    videoStorageKey,
+    audioStorageKey,
+    characterId,
+    enhanceFace
+  } = payload;
 
-async function processLipSync(job) {
-  const payload = getPayload(job);
-
-  const videoKey = payload.videoKey || payload.videoStorageKey;
-  const audioKey = payload.audioKey || payload.audioStorageKey;
-
-  if (!videoKey || !audioKey) {
-    throw new Error('Lip-sync requires videoKey and audioKey.');
+  if (!videoStorageKey || !audioStorageKey) {
+    throw new Error(
+      'Video and audio storage keys are required for lip-sync.'
+    );
   }
 
-  const [videoAsset, audioAsset] = await Promise.all([
-    mediaService.retrieveMedia({
-      userId: job.userId,
-      key: videoKey
-    }),
-    mediaService.retrieveMedia({
-      userId: job.userId,
-      key: audioKey
-    })
-  ]);
+  const video = await mediaService.retrieveMedia({
+    userId: job.userId,
+    key: videoStorageKey
+  });
 
-  if (!videoAsset || !videoAsset.buffer) {
+  const audio = await mediaService.retrieveMedia({
+    userId: job.userId,
+    key: audioStorageKey
+  });
+
+  if (!video || !video.buffer) {
     throw new Error('Source video could not be retrieved.');
   }
 
-  if (!audioAsset || !audioAsset.buffer) {
-    throw new Error('Dialogue audio could not be retrieved.');
+  if (!audio || !audio.buffer) {
+    throw new Error('Source audio could not be retrieved.');
   }
 
   const result = await lipSync.synchronizeDialogue({
     video: {
-      buffer: videoAsset.buffer,
-      contentType: videoAsset.metadata?.contentType || 'video/mp4'
+      buffer: video.buffer,
+      contentType: video.contentType
     },
     audio: {
-      buffer: audioAsset.buffer,
-      contentType: audioAsset.metadata?.contentType || 'audio/wav'
+      buffer: audio.buffer,
+      contentType: audio.contentType
     },
-    characterId: payload.characterId,
-    enhanceFace: Boolean(payload.enhanceFace)
+    characterId: characterId || null,
+    enhanceFace: enhanceFace === true
   });
 
   if (!result || !Buffer.isBuffer(result.video)) {
-    throw new Error('Lip-sync provider returned no video.');
+    throw new Error('Lip-sync provider returned invalid video data.');
   }
 
   const saved = await mediaService.saveMedia({
     userId: job.userId,
-    projectId: job.projectId,
     category: 'videos',
     fileName: `lipsync-${job.id}.mp4`,
     contentType: result.contentType || 'video/mp4',
     buffer: result.video
   });
 
+  const asset = await assetService.createGeneratedAsset({
+    name: `Lip-sync ${job.id}`,
+    userId: job.userId,
+    projectId: job.projectId,
+    jobId: job.id,
+    sceneId: job.sceneId,
+    characterId: characterId || null,
+    type: 'video',
+    storageKey: saved.key,
+    contentType: saved.contentType,
+    fileSize: saved.size,
+    provider: result.provider || 'lipsync-worker'
+  });
+
   return {
     success: true,
-    provider: result.provider,
+    type: 'lipsync',
     storageKey: saved.key,
-    contentType: saved.contentType
+    assetId: asset.id,
+    contentType: saved.contentType,
+    fileSize: saved.size
   };
 }
 
-async function processRender(job) {
+async function processRender(job, payload) {
   const result = await videoRendering.createRenderJob({
-    ...getPayload(job),
+    ...payload,
     userId: job.userId,
-    projectId: job.projectId
+    projectId: job.projectId,
+    jobId: job.id
   });
 
-  if (!result || !result.taskId) {
-    throw new Error('Render provider did not return a task ID.');
+  if (!result || !getTaskId(result)) {
+    throw new Error(
+      'Render worker did not return a valid task ID.'
+    );
   }
 
   return {
-    success: true,
+    ...result,
     pending: true,
-    status: 'Processing',
-    provider: result.provider,
-    providerTaskId: result.providerTaskId || result.taskId,
-    output: result
+    providerTaskId: getTaskId(result)
   };
 }
 
 async function dispatchJob(job) {
+  const payload = parsePayload(job.inputPayload);
+
   switch (job.jobType) {
     case 'video':
-      return processVideo(job);
+      return processVideoJob(job.id);
 
     case 'voice':
-      return processVoice(job);
+      return processVoiceJob({
+        userId: job.userId,
+        jobId: job.id,
+        projectId: job.projectId,
+        sceneId: job.sceneId,
+        inputPayload: payload
+      });
 
     case 'lipsync':
-      return processLipSync(job);
+      return processLipSync(job, payload);
 
     case 'render':
-      return processRender(job);
+      return processRender(job, payload);
 
     default:
-      throw new Error(`Unsupported job type: ${job.jobType}`);
+      throw new Error(
+        `Unsupported worker job type: ${job.jobType}`
+      );
   }
 }
 
 async function handleJobFailure(job, error) {
   const message = error?.message || 'Job processing failed.';
 
-  // Never automatically resubmit an external task
-  // that may already have been accepted.
+  // If an external task was already submitted, keep the job
+  // Processing so the scheduler can continue monitoring it.
   if (job.providerTaskId) {
     await jobQueue.updateJob(job.id, {
       status: 'Processing',
-      error: message
+      error: message,
+      workerHeartbeatAt: new Date().toISOString()
     });
 
     return {
       success: false,
       pending: true,
-      message
+      message,
+      providerTaskId: job.providerTaskId
     };
   }
 
@@ -167,102 +219,86 @@ async function handleJobFailure(job, error) {
 
   return {
     success: false,
-    status: 'Failed',
-    message,
-    attemptsRemaining: Math.max(0, MAX_ATTEMPTS - job.attempts)
+    pending: false,
+    message
   };
 }
 
-async function processJobLocked(jobId, isLockLost) {
-  let job = await jobQueue.getJob(jobId);
-
-  if (!job) {
-    throw new Error('Job not found.');
+async function processJob(jobId) {
+  if (!jobId) {
+    throw new Error('Job ID is required.');
   }
 
-  if (job.status !== 'Queued') {
-    return {
-      success: false,
-      message: `Job is ${job.status}, not Queued.`
-    };
-  }
+  return withLock(`job-${jobId}`, async () => {
+    let job = await jobQueue.getJob(jobId);
 
-  try {
-    job = await jobQueue.incrementAttempt(jobId);
-
-    if (isLockLost()) {
-      throw new Error('Worker lock was lost.');
+    if (!job) {
+      throw new Error('Job not found.');
     }
 
-    const result = await dispatchJob(job);
-
-    if (isLockLost()) {
-      throw new Error('Worker lock was lost during processing.');
+    if (
+      job.status === 'Completed' ||
+      job.status === 'Failed' ||
+      job.status === 'Cancelled'
+    ) {
+      return {
+        success: job.status === 'Completed',
+        status: job.status,
+        job
+      };
     }
 
-    if (isPending(result)) {
-      await jobQueue.updateJob(jobId, {
-        status: 'Processing',
-        provider: result.provider || job.provider,
-        providerTaskId: result.providerTaskId || null,
-        progress: result.progress || 0,
-        output: result.output || null,
+    if (job.status === 'Queued') {
+      job = await jobQueue.incrementAttempt(jobId);
+    }
+
+    try {
+      const result = await dispatchJob(job);
+
+      if (isPending(result)) {
+        const taskId = getTaskId(result);
+
+        await jobQueue.updateJob(job.id, {
+          status: 'Processing',
+          providerTaskId: taskId || job.providerTaskId,
+          provider: result.provider || job.provider,
+          progress: Math.max(
+            job.progress || 0,
+            Number(result.progress) || 1
+          ),
+          outputPayload: result.outputPayload || {},
+          workerHeartbeatAt: new Date().toISOString(),
+          error: null
+        });
+
+        return {
+          success: true,
+          pending: true,
+          jobId: job.id,
+          providerTaskId: taskId || job.providerTaskId,
+          result
+        };
+      }
+
+      await jobQueue.updateJob(job.id, {
+        status: 'Completed',
+        progress: 100,
+        outputPayload: result || {},
+        completedAt: new Date().toISOString(),
+        workerHeartbeatAt: new Date().toISOString(),
         error: null
       });
 
       return {
         success: true,
-        pending: true,
-        jobId,
+        pending: false,
+        jobId: job.id,
         result
       };
+    } catch (error) {
+      return handleJobFailure(job, error);
     }
-
-    await jobQueue.updateJob(jobId, {
-      status: 'Completed',
-      progress: 100,
-      storageKey: result?.storageKey || null,
-      output: result || null,
-      error: null
-    });
-
-    return {
-      success: true,
-      status: 'Completed',
-      jobId,
-      result
-    };
-  } catch (error) {
-    const latestJob = await jobQueue.getJob(jobId);
-
-    if (!latestJob) throw error;
-
-    const failure = await handleJobFailure(latestJob, error);
-
-    return {
-      ...failure,
-      jobId
-    };
-  }
-}
-
-async function processJob(jobId) {
-  const locked = await withLock(
-    `job-${jobId}`,
-    async ({ isLockLost }) => {
-      return processJobLocked(jobId, isLockLost);
-    }
-  );
-
-  if (!locked.acquired) {
-    return {
-      success: false,
-      skipped: true,
-      reason: locked.reason
-    };
-  }
-
-  return locked.result;
+  });
 }
 
 async function processNextJob() {
@@ -276,13 +312,29 @@ async function processNextJob() {
     };
   }
 
-  return processJob(jobs[0].id);
+  const job = jobs[0];
+
+  try {
+    return await processJob(job.id);
+  } catch (error) {
+    return {
+      success: false,
+      processed: true,
+      jobId: job.id,
+      message: error.message
+    };
+  }
 }
 
 async function processQueue(limit = 5) {
   const results = [];
 
-  for (let i = 0; i < limit; i++) {
+  const safeLimit = Math.max(
+    1,
+    Math.min(Number(limit) || 5, 20)
+  );
+
+  for (let i = 0; i < safeLimit; i += 1) {
     const result = await processNextJob();
 
     if (!result.processed && result.message === 'No queued jobs.') {
@@ -290,8 +342,6 @@ async function processQueue(limit = 5) {
     }
 
     results.push(result);
-
-    if (result.skipped) break;
   }
 
   return {
@@ -307,5 +357,6 @@ module.exports = {
   processQueue,
   processLipSync,
   processRender,
-  handleJobFailure
+  handleJobFailure,
+  isPending
 };
