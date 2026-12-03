@@ -27,7 +27,8 @@ function getLockStore() {
   return getStore({
     name: STORE_NAME,
     siteID,
-    token
+    token,
+    consistency: 'strong'
   });
 }
 
@@ -59,13 +60,14 @@ async function acquireLock(name) {
   const key = getLockKey(name);
 
   const owner = crypto.randomUUID();
+  const now = Date.now();
 
   const lock = {
     name,
     owner,
-    expiresAt: Date.now() + LOCK_DURATION_MS,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString()
+    expiresAt: now + LOCK_DURATION_MS,
+    createdAt: new Date(now).toISOString(),
+    updatedAt: new Date(now).toISOString()
   };
 
   const current = await store.getWithMetadata(
@@ -154,15 +156,18 @@ async function renewLock(lock) {
   if (
     !current ||
     !current.data ||
-    current.data.owner !== lock.owner
+    current.data.owner !== lock.owner ||
+    Number(current.data.expiresAt) <= Date.now()
   ) {
     return false;
   }
 
+  const now = Date.now();
+
   const updatedLock = {
     ...current.data,
-    expiresAt: Date.now() + LOCK_DURATION_MS,
-    updatedAt: new Date().toISOString()
+    expiresAt: now + LOCK_DURATION_MS,
+    updatedAt: new Date(now).toISOString()
   };
 
   const result = await store.setJSON(
