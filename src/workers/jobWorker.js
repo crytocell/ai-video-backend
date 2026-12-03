@@ -4,394 +4,363 @@
 const jobQueue = require('../services/jobQueue');
 const mediaService = require('../services/mediaService');
 const assetService = require('../services/assetService');
-const lipSync = require('../services/lipSync');
-const videoRendering = require('../services/videoRendering');
 
 const {
-  processVideoJob
-} = require('../services/videoGeneration');
-
-const {
-  processVoiceJob
-} = require('./voiceJobProcessor');
+  getRenderStatus,
+  downloadRenderOutput
+} = require('../providers/video/renderWorker');
 
 const {
   withLock
 } = require('../services/workerLock');
 
-function parsePayload(value) {
-  if (!value) return {};
+const MAX_OUTPUT_SIZE = 100 * 1024 * 1024;
 
-  if (typeof value === 'object') {
-    return value;
-  }
-
-  try {
-    return JSON.parse(value);
-  } catch {
-    return {};
-  }
-}
-
-function getTaskId(result) {
-  return (
-    result?.providerTaskId ||
-    result?.taskId ||
-    result?.task_id ||
-    result?.id ||
-    null
+function isLockUnavailable(result) {
+  return Boolean(
+    result &&
+    result.acquired === false &&
+    result.skipped === true
   );
 }
 
-function isPending(result) {
-  if (!result) return false;
+function normalizeStatus(status) {
+  return String(status || '')
+    .trim()
+    .toLowerCase();
+}
 
-  const status = String(
-    result.status || ''
+function validateJob(job) {
+  if (!job || typeof job !== 'object') {
+    throw new Error('A render job is required.');
+  }
+
+  if (!job.id) {
+    throw new Error('Render job ID is missing.');
+  }
+
+  if (!job.userId) {
+    throw new Error('Render job user ID is missing.');
+  }
+
+  if (!job.providerTaskId) {
+    throw new Error('Render worker task ID is missing.');
+  }
+}
+
+function validateDownload(download) {
+  if (
+    !download ||
+    download.success !== true ||
+    !Buffer.isBuffer(download.buffer) ||
+    download.buffer.length === 0
+  ) {
+    throw new Error(
+      'Render worker did not return a valid video file.'
+    );
+  }
+
+  if (download.buffer.length > MAX_OUTPUT_SIZE) {
+    throw new Error('Rendered video exceeds the 100 MB limit.');
+  }
+
+  const contentType = String(
+    download.contentType || 'video/mp4'
   ).toLowerCase();
 
-  return (
-    result.pending === true ||
-    result.asynchronous === true ||
-    Boolean(getTaskId(result)) ||
-    [
-      'queued',
-      'processing',
-      'pending',
-      'running',
-      'submitted'
-    ].includes(status)
-  );
-}
-
-async function processLipSync(job, payload) {
-  const {
-    videoStorageKey,
-    audioStorageKey,
-    characterId,
-    enhanceFace
-  } = payload;
-
-  if (!videoStorageKey || !audioStorageKey) {
-    throw new Error(
-      'Video and audio storage keys are required for lip-sync.'
-    );
+  if (
+    contentType !== 'video/mp4' &&
+    contentType !== 'application/octet-stream'
+  ) {
+    throw new Error('Rendered output is not an MP4 video.');
   }
-
-  const video = await mediaService.retrieveMedia({
-    userId: job.userId,
-    key: videoStorageKey
-  });
-
-  const audio = await mediaService.retrieveMedia({
-    userId: job.userId,
-    key: audioStorageKey
-  });
-
-  if (!video?.buffer) {
-    throw new Error(
-      'Source video could not be retrieved.'
-    );
-  }
-
-  if (!audio?.buffer) {
-    throw new Error(
-      'Source audio could not be retrieved.'
-    );
-  }
-
-  const result = await lipSync.synchronizeDialogue({
-    video: {
-      buffer: video.buffer,
-      contentType: video.contentType
-    },
-    audio: {
-      buffer: audio.buffer,
-      contentType: audio.contentType
-    },
-    characterId: characterId || null,
-    enhanceFace: enhanceFace === true
-  });
 
   if (
-    !result ||
-    !Buffer.isBuffer(result.video) ||
-    result.video.length === 0
+    download.buffer.length < 12 ||
+    download.buffer.toString('ascii', 4, 8) !== 'ftyp'
   ) {
-    throw new Error(
-      'Lip-sync provider returned invalid video data.'
-    );
+    throw new Error('Rendered output is not a valid MP4 file.');
   }
 
-  const contentType =
-    result.contentType || 'video/mp4';
+  return true;
+}
 
-  const saved = await mediaService.saveMedia({
-    userId: job.userId,
-    category: 'videos',
-    fileName: `lipsync-${job.id}.mp4`,
-    contentType,
-    buffer: result.video
-  });
+function makeFileName(job) {
+  const safeId = String(job.id)
+    .replace(/[^a-zA-Z0-9_-]/g, '');
 
-  const asset = await assetService.createGeneratedAsset({
-    name: `Lip-sync ${job.id}`,
-    userId: job.userId,
-    projectId: job.projectId,
+  return `flow-render-${safeId || Date.now()}.mp4`;
+}
+
+async function saveCompletedRender(job, isLockLost = () => false) {
+  validateJob(job);
+
+  if (isLockLost()) {
+    throw new Error('Render monitoring lock was lost.');
+  }
+
+  const fileName = makeFileName(job);
+
+  // Check Airtable first to avoid creating duplicate export assets.
+  const existingAsset = await assetService.findGeneratedAsset({
     jobId: job.id,
-    sceneId: job.sceneId,
-    characterId: characterId || null,
-    type: 'video',
-    storageKey: saved.key,
-    contentType: saved.contentType || contentType,
-    fileSize: saved.size,
-    provider: result.provider || 'lipsync-worker'
+    type: 'export',
+    name: fileName,
+    userId: job.userId
   });
 
-  return {
-    success: true,
-    type: 'lipsync',
-    storageKey: saved.key,
-    assetId: asset.id,
-    contentType: saved.contentType || contentType,
-    fileSize: saved.size
-  };
-}
+  if (existingAsset && existingAsset.storageKey) {
+    if (isLockLost()) {
+      throw new Error('Render monitoring lock was lost.');
+    }
 
-async function processRender(job, payload) {
-  const result = await videoRendering.createRenderJob({
-    ...payload,
-    userId: job.userId,
-    projectId: job.projectId,
-    jobId: job.id
-  });
-
-  const taskId = getTaskId(result);
-
-  if (!taskId) {
-    throw new Error(
-      'Render worker did not return a valid task ID.'
-    );
-  }
-
-  return {
-    ...result,
-    pending: true,
-    providerTaskId: String(taskId)
-  };
-}
-
-async function dispatchJob(job) {
-  const payload = parsePayload(job.inputPayload);
-
-  switch (job.jobType) {
-    case 'video':
-      return processVideoJob(job.id);
-
-    case 'voice':
-      return processVoiceJob({
-        userId: job.userId,
-        jobId: job.id,
-        projectId: job.projectId,
-        sceneId: job.sceneId,
-        inputPayload: payload
-      });
-
-    case 'lipsync':
-      return processLipSync(job, payload);
-
-    case 'render':
-      return processRender(job, payload);
-
-    default:
-      throw new Error(
-        `Unsupported worker job type: ${job.jobType}`
-      );
-  }
-}
-
-async function handleJobFailure(job, error) {
-  const message =
-    error?.message || 'Job processing failed.';
-
-  let latestJob = job;
-
-  try {
-    latestJob = await jobQueue.getJob(job.id);
-  } catch (reloadError) {
-    // Keep the original job data if Airtable is unavailable.
-  }
-
-  if (
-    latestJob &&
-    latestJob.providerTaskId &&
-    latestJob.status !== 'Completed' &&
-    latestJob.status !== 'Cancelled'
-  ) {
-    await jobQueue.updateJob(job.id, {
-      status: 'Processing',
-      error: message,
-      workerHeartbeatAt: new Date().toISOString()
+    const completedJob = await jobQueue.updateJob(job.id, {
+      status: 'Completed',
+      progress: 100,
+      storageKey: existingAsset.storageKey,
+      videoUrl: existingAsset.fileUrl || null,
+      error: null,
+      completedAt: new Date().toISOString(),
+      outputPayload: {
+        taskId: job.providerTaskId,
+        storageKey: existingAsset.storageKey,
+        fileUrl: existingAsset.fileUrl || null,
+        contentType: existingAsset.contentType || 'video/mp4',
+        fileSize: existingAsset.fileSize || null,
+        assetId: existingAsset.id,
+        recovered: true
+      }
     });
 
     return {
-      success: false,
-      pending: true,
-      message,
-      providerTaskId: latestJob.providerTaskId
-    };
-  }
-
-  await jobQueue.updateJob(job.id, {
-    status: 'Failed',
-    error: message
-  });
-
-  return {
-    success: false,
-    pending: false,
-    message
-  };
-}
-
-async function processJob(jobId) {
-  if (!jobId) {
-    throw new Error('Job ID is required.');
-  }
-
-  return withLock(`job-${jobId}`, async () => {
-    let job = await jobQueue.getJob(jobId);
-
-    if (!job) {
-      throw new Error('Job not found.');
-    }
-
-    if (
-      job.status === 'Completed' ||
-      job.status === 'Failed' ||
-      job.status === 'Cancelled'
-    ) {
-      return {
-        success: job.status === 'Completed',
-        status: job.status,
-        job
-      };
-    }
-
-    if (job.status === 'Queued') {
-      job = await jobQueue.incrementAttempt(jobId);
-    }
-
-    try {
-      const result = await dispatchJob(job);
-
-      if (isPending(result)) {
-        const taskId = getTaskId(result);
-
-        await jobQueue.updateJob(job.id, {
-          status: 'Processing',
-          providerTaskId: taskId || job.providerTaskId,
-          provider: result.provider || job.provider,
-          progress: Math.max(
-            Number(job.progress) || 0,
-            Number(result.progress) || 1
-          ),
-          outputPayload: result.outputPayload || {},
-          workerHeartbeatAt: new Date().toISOString(),
-          error: null
-        });
-
-        return {
-          success: true,
-          pending: true,
-          jobId: job.id,
-          providerTaskId: taskId || job.providerTaskId,
-          result
-        };
-      }
-
-      await jobQueue.updateJob(job.id, {
-        status: 'Completed',
-        progress: 100,
-        outputPayload: result || {},
-        completedAt: new Date().toISOString(),
-        workerHeartbeatAt: new Date().toISOString(),
-        error: null
-      });
-
-      return {
-        success: true,
-        pending: false,
-        jobId: job.id,
-        result
-      };
-    } catch (error) {
-      return handleJobFailure(job, error);
-    }
-  });
-}
-
-async function processNextJob() {
-  const jobs = await jobQueue.getQueuedJobs(1);
-
-  if (!jobs.length) {
-    return {
       success: true,
-      processed: false,
-      message: 'No queued jobs.'
+      recovered: true,
+      job: completedJob,
+      asset: existingAsset
     };
   }
 
-  const job = jobs[0];
-
-  try {
-    return await processJob(job.id);
-  } catch (error) {
-    return {
-      success: false,
-      processed: true,
-      jobId: job.id,
-      message: error.message
-    };
-  }
-}
-
-async function processQueue(limit = 5) {
-  const results = [];
-
-  const safeLimit = Math.max(
-    1,
-    Math.min(Number(limit) || 5, 20)
+  // Download the completed output from the render worker.
+  const download = await downloadRenderOutput(
+    job.providerTaskId
   );
 
-  for (let index = 0; index < safeLimit; index += 1) {
-    const result = await processNextJob();
+  validateDownload(download);
 
-    if (
-      !result.processed &&
-      result.message === 'No queued jobs.'
-    ) {
-      break;
-    }
-
-    results.push(result);
+  if (isLockLost()) {
+    throw new Error('Render monitoring lock was lost.');
   }
+
+  // Store the finished video in the main Flow media store.
+  const savedMedia = await mediaService.saveMedia({
+    userId: job.userId,
+    category: 'exports',
+    fileName,
+    contentType: 'video/mp4',
+    buffer: download.buffer
+  });
+
+  if (!savedMedia || !savedMedia.success || !savedMedia.key) {
+    throw new Error('Could not save the rendered video.');
+  }
+
+  if (isLockLost()) {
+    throw new Error('Render monitoring lock was lost.');
+  }
+
+  // Create the corresponding GeneratedAssets record.
+  const asset = await assetService.createGeneratedAsset({
+    name: fileName,
+    userId: job.userId,
+    projectId: job.projectId || undefined,
+    jobId: job.id,
+    type: 'export',
+    storageKey: savedMedia.key,
+    contentType: 'video/mp4',
+    fileSize: savedMedia.size || download.buffer.length,
+    duration: job.duration || undefined,
+    provider: job.provider || 'render-worker'
+  });
+
+  if (!asset || !asset.id) {
+    throw new Error(
+      'The video was saved, but its GeneratedAssets record could not be confirmed.'
+    );
+  }
+
+  if (isLockLost()) {
+    throw new Error('Render monitoring lock was lost.');
+  }
+
+  // Mark the original Airtable job as completed.
+  const completedJob = await jobQueue.updateJob(job.id, {
+    status: 'Completed',
+    progress: 100,
+    storageKey: savedMedia.key,
+    videoUrl: asset.fileUrl || null,
+    error: null,
+    completedAt: new Date().toISOString(),
+    outputPayload: {
+      taskId: job.providerTaskId,
+      storageKey: savedMedia.key,
+      fileUrl: asset.fileUrl || null,
+      contentType: 'video/mp4',
+      fileSize: savedMedia.size || download.buffer.length,
+      assetId: asset.id
+    }
+  });
 
   return {
     success: true,
-    processed: results.length,
-    results
+    recovered: false,
+    job: completedJob,
+    asset
   };
 }
 
+async function monitorRenderLocked(job, isLockLost) {
+  validateJob(job);
+
+  if (typeof isLockLost !== 'function') {
+    throw new Error('Render lock status checker is required.');
+  }
+
+  if (job.status !== 'Processing') {
+    return {
+      success: true,
+      skipped: true,
+      reason: 'JOB_NOT_PROCESSING',
+      jobId: job.id,
+      status: job.status
+    };
+  }
+
+  if (isLockLost()) {
+    throw new Error('Render monitoring lock was lost.');
+  }
+
+  const renderStatus = await getRenderStatus(
+    job.providerTaskId
+  );
+
+  if (!renderStatus || renderStatus.success !== true) {
+    throw new Error('Could not retrieve render worker status.');
+  }
+
+  if (isLockLost()) {
+    throw new Error('Render monitoring lock was lost.');
+  }
+
+  const status = normalizeStatus(renderStatus.status);
+
+  if (
+    status === 'queued' ||
+    status === 'processing'
+  ) {
+    const progress = Number(renderStatus.progress);
+
+    const updates = {
+      workerHeartbeatAt: new Date().toISOString()
+    };
+
+    if (Number.isFinite(progress)) {
+      updates.progress = Math.max(
+        1,
+        Math.min(99, progress)
+      );
+    }
+
+    const updatedJob = await jobQueue.updateJob(
+      job.id,
+      updates
+    );
+
+    return {
+      success: true,
+      completed: false,
+      jobId: job.id,
+      status: renderStatus.status,
+      progress: updatedJob.progress
+    };
+  }
+
+  if (
+    status === 'failed' ||
+    status === 'error'
+  ) {
+    const errorMessage =
+      renderStatus.error ||
+      'The render worker failed to generate the video.';
+
+    const failedJob = await jobQueue.updateJob(
+      job.id,
+      {
+        status: 'Failed',
+        error: String(errorMessage),
+        workerHeartbeatAt: new Date().toISOString()
+      }
+    );
+
+    return {
+      success: false,
+      jobId: job.id,
+      status: 'Failed',
+      error: failedJob.error
+    };
+  }
+
+  if (status === 'cancelled' || status === 'canceled') {
+    const cancelledJob = await jobQueue.updateJob(
+      job.id,
+      {
+        status: 'Cancelled',
+        error: 'Render task was cancelled by the render worker.'
+      }
+    );
+
+    return {
+      success: false,
+      jobId: job.id,
+      status: cancelledJob.status
+    };
+  }
+
+  if (status === 'completed' || status === 'succeeded') {
+    return saveCompletedRender(job, isLockLost);
+  }
+
+  throw new Error(
+    `Unknown render worker status: ${renderStatus.status}`
+  );
+}
+
+async function monitorRender(jobOrId) {
+  const job = typeof jobOrId === 'string'
+    ? await jobQueue.getJob(jobOrId)
+    : jobOrId;
+
+  validateJob(job);
+
+  if (job.status !== 'Processing') {
+    return {
+      success: true,
+      skipped: true,
+      reason: 'JOB_NOT_PROCESSING',
+      jobId: job.id,
+      status: job.status
+    };
+  }
+
+  return withLock(
+    `render-${job.id}`,
+    async ({ isLockLost }) => {
+      return monitorRenderLocked(job, isLockLost);
+    }
+  );
+}
+
 module.exports = {
-  processJob,
-  processNextJob,
-  processQueue,
-  processLipSync,
-  processRender,
-  handleJobFailure,
-  dispatchJob,
-  isPending,
-  getTaskId
+  monitorRender,
+  monitorRenderLocked,
+  saveCompletedRender
 };
