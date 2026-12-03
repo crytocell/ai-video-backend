@@ -13,8 +13,8 @@
     "start": "node src/server.js"
   },
   "dependencies": {
+    "@netlify/blobs": "^10.0.0",
     "express": "^4.21.2",
-    "helmet": "^8.0.0",
-    "cors": "^2.8.5"
+    "helmet": "^8.0.0"
   }
 }
