@@ -1,145 +1,217 @@
 
 'use strict';
 
-const { getTable } = require('../config/database');
-const { retrieveMedia } = require('../services/mediaService');
+const {
+  retrieveMedia
+} = require('../services/mediaService');
 
-const ASSETS_TABLE = 'GENERATED_ASSETS';
+const {
+  getTable
+} = require('../config/database');
 
-function escapeFormulaValue(value) {
-  return String(value)
-    .replace(/\\/g, '\\\\')
-    .replace(/'/g, "\\'");
+// ============================================
+// HELPERS
+// ============================================
+
+function sendError(res, status, message) {
+  return res.status(status).json({
+    success: false,
+    message
+  });
 }
 
-function getField(record, name) {
-  return record?.fields?.[name] ?? null;
+function getUserId(req) {
+  return req.user?.id || null;
 }
 
-async function findUserAsset(assetId, userId) {
-  const formula =
-    `AND(RECORD_ID()='${escapeFormulaValue(assetId)}', ` +
-    `{UserId}='${escapeFormulaValue(userId)}')`;
-
-  const records = await getTable(ASSETS_TABLE)
-    .select({
-      filterByFormula: formula,
-      maxRecords: 1
-    })
-    .firstPage();
-
-  return records[0] || null;
-}
-
-function normalizeMediaResult(result) {
-  if (Buffer.isBuffer(result)) {
-    return {
-      buffer: result,
-      contentType: null
-    };
+async function findOwnedAsset(assetId, userId) {
+  if (!assetId || !userId) {
+    return null;
   }
 
-  if (result instanceof Uint8Array) {
-    return {
-      buffer: Buffer.from(result),
-      contentType: null
-    };
-  }
-
-  if (result && Buffer.isBuffer(result.buffer)) {
-    return {
-      buffer: result.buffer,
-      contentType: result.contentType || null
-    };
-  }
-
-  if (result && result.data && Buffer.isBuffer(result.data)) {
-    return {
-      buffer: result.data,
-      contentType: result.contentType || null
-    };
-  }
-
-  return null;
-}
-
-async function getAssetFile(req, res, next) {
   try {
-    const asset = await findUserAsset(
+    const record = await getTable('GENERATED_ASSETS').find(assetId);
+
+    if (
+      String(record.fields.UserId) !== String(userId)
+    ) {
+      return null;
+    }
+
+    return record;
+  } catch (error) {
+    if (
+      error.statusCode === 404 ||
+      error.error === 'NOT_FOUND'
+    ) {
+      return null;
+    }
+
+    throw error;
+  }
+}
+
+// ============================================
+// RETRIEVE MEDIA BY ASSET ID
+// GET /api/media/assets/:assetId
+// ============================================
+
+async function getAssetMedia(req, res) {
+  try {
+    const userId = getUserId(req);
+
+    if (!userId) {
+      return sendError(res, 401, 'Authentication required.');
+    }
+
+    const asset = await findOwnedAsset(
       req.params.assetId,
-      req.user.id
+      userId
     );
 
     if (!asset) {
-      return res.status(404).json({
-        success: false,
-        message: 'Media asset not found.'
-      });
+      return sendError(res, 404, 'Media not found.');
     }
 
-    const storageKey = getField(asset, 'StorageKey');
+    const storageKey = asset.fields.StorageKey;
 
-    if (
-      typeof storageKey !== 'string' ||
-      !storageKey.startsWith(`${req.user.id}/`)
-    ) {
-      return res.status(404).json({
-        success: false,
-        message: 'Media asset not found.'
-      });
+    if (!storageKey) {
+      return sendError(
+        res,
+        404,
+        'Media file is unavailable.'
+      );
     }
 
-    const mediaResult = await retrieveMedia({
-      userId: req.user.id,
+    const result = await retrieveMedia({
+      userId,
+      key: storageKey,
       storageKey
     });
 
-    const media = normalizeMediaResult(mediaResult);
-
-    if (!media || !media.buffer.length) {
-      return res.status(404).json({
-        success: false,
-        message: 'Media file could not be found.'
-      });
+    if (!result || !result.buffer) {
+      return sendError(
+        res,
+        404,
+        'Media file could not be retrieved.'
+      );
     }
 
     const contentType =
-      media.contentType ||
-      getField(asset, 'ContentType') ||
+      result.metadata?.contentType ||
+      asset.fields.ContentType ||
       'application/octet-stream';
-
-    const allowedTypes = [
-      'image/jpeg',
-      'image/png',
-      'image/webp',
-      'video/mp4',
-      'video/webm',
-      'audio/mpeg',
-      'audio/wav',
-      'audio/mp4'
-    ];
-
-    if (!allowedTypes.includes(contentType)) {
-      return res.status(415).json({
-        success: false,
-        message: 'Unsupported media content type.'
-      });
-    }
 
     res.set({
       'Content-Type': contentType,
-      'Content-Length': String(media.buffer.length),
+      'Content-Length': String(result.buffer.length),
       'Content-Disposition': 'inline',
       'Cache-Control': 'private, no-store',
       'X-Content-Type-Options': 'nosniff'
     });
 
-    return res.status(200).send(media.buffer);
+    return res.status(200).send(result.buffer);
+
   } catch (error) {
-    next(error);
+    console.error('Retrieve asset media error:', error);
+
+    if (error.statusCode === 404) {
+      return sendError(res, 404, 'Media not found.');
+    }
+
+    return sendError(
+      res,
+      500,
+      'Unable to retrieve media right now.'
+    );
   }
 }
 
+// ============================================
+// RETRIEVE MEDIA BY STORAGE KEY
+// GET /api/media/file
+// ============================================
+
+async function getMediaFile(req, res) {
+  try {
+    const userId = getUserId(req);
+    const storageKey = req.query.key;
+
+    if (!userId) {
+      return sendError(res, 401, 'Authentication required.');
+    }
+
+    if (
+      typeof storageKey !== 'string' ||
+      !storageKey.trim() ||
+      storageKey.length > 500
+    ) {
+      return sendError(res, 400, 'A valid media key is required.');
+    }
+
+    // Only allow access to files registered to this user.
+    const records = await getTable('GENERATED_ASSETS')
+      .select({
+        filterByFormula:
+          `AND({UserId}='${String(userId)
+            .replace(/\\/g, '\\\\')
+            .replace(/'/g, "\\'")}',` +
+          `{StorageKey}='${String(storageKey)
+            .replace(/\\/g, '\\\\')
+            .replace(/'/g, "\\'")}')`,
+        maxRecords: 1
+      })
+      .firstPage();
+
+    if (!records.length) {
+      return sendError(res, 404, 'Media not found.');
+    }
+
+    const result = await retrieveMedia({
+      userId,
+      key: storageKey,
+      storageKey
+    });
+
+    if (!result || !result.buffer) {
+      return sendError(res, 404, 'Media file not found.');
+    }
+
+    const contentType =
+      result.metadata?.contentType ||
+      records[0].fields.ContentType ||
+      'application/octet-stream';
+
+    res.set({
+      'Content-Type': contentType,
+      'Content-Length': String(result.buffer.length),
+      'Content-Disposition': 'inline',
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff'
+    });
+
+    return res.status(200).send(result.buffer);
+
+  } catch (error) {
+    console.error('Retrieve media file error:', error);
+
+    if (error.statusCode === 404) {
+      return sendError(res, 404, 'Media not found.');
+    }
+
+    return sendError(
+      res,
+      500,
+      'Unable to retrieve media right now.'
+    );
+  }
+}
+
+// ============================================
+// EXPORTS
+// ============================================
+
 module.exports = {
-  getAssetFile
+  getAssetMedia,
+  getMediaFile
 };
