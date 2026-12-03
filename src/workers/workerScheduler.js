@@ -15,7 +15,7 @@ const {
 
 const {
   monitorRender
-} = require('./renderStatusMonitor');
+} = require('../workers/renderStatusMonitor');
 
 const {
   withLock
@@ -48,7 +48,10 @@ function parseJob(record) {
   return jobQueue.formatJob(record);
 }
 
-async function getActiveJobs(jobType, limit = DEFAULT_MONITOR_LIMIT) {
+async function getActiveJobs(
+  jobType,
+  limit = DEFAULT_MONITOR_LIMIT
+) {
   const allowedTypes = ['video', 'render'];
 
   if (!allowedTypes.includes(jobType)) {
@@ -78,7 +81,11 @@ async function getActiveJobs(jobType, limit = DEFAULT_MONITOR_LIMIT) {
     .filter(Boolean);
 }
 
-async function monitorJobs(jobs, monitorFunction, jobType) {
+async function monitorJobs(
+  jobs,
+  monitorFunction,
+  jobType
+) {
   const results = [];
   const errors = [];
 
@@ -102,7 +109,7 @@ async function monitorJobs(jobs, monitorFunction, jobType) {
         error: message
       });
 
-      // Keep the job Processing so it can be checked again.
+      // Leave the job available for another monitoring attempt.
       try {
         await jobQueue.updateJob(job.id, {
           workerHeartbeatAt: new Date().toISOString()
@@ -127,12 +134,12 @@ async function monitorJobs(jobs, monitorFunction, jobType) {
   };
 }
 
-async function monitorActiveVideos(limit = DEFAULT_MONITOR_LIMIT) {
-  const safeLimit = normalizeLimit(limit);
-
+async function monitorActiveVideos(
+  limit = DEFAULT_MONITOR_LIMIT
+) {
   const jobs = await getActiveJobs(
     'video',
-    safeLimit
+    limit
   );
 
   return monitorJobs(
@@ -142,12 +149,12 @@ async function monitorActiveVideos(limit = DEFAULT_MONITOR_LIMIT) {
   );
 }
 
-async function monitorActiveRenders(limit = DEFAULT_MONITOR_LIMIT) {
-  const safeLimit = normalizeLimit(limit);
-
+async function monitorActiveRenders(
+  limit = DEFAULT_MONITOR_LIMIT
+) {
   const jobs = await getActiveJobs(
     'render',
-    safeLimit
+    limit
   );
 
   return monitorJobs(
@@ -164,7 +171,7 @@ async function runWorkerCycle(options = {}) {
 
   return withLock(
     'global-worker-scheduler',
-    async () => {
+    async ({ isLockLost }) => {
       const startedAt = new Date().toISOString();
 
       const cycle = {
@@ -186,6 +193,10 @@ async function runWorkerCycle(options = {}) {
       };
 
       // Stage 1: process one queued job.
+      if (isLockLost()) {
+        throw new Error('Worker scheduler lock was lost.');
+      }
+
       try {
         cycle.queuedJob = await processNextJob();
       } catch (error) {
@@ -197,6 +208,10 @@ async function runWorkerCycle(options = {}) {
       }
 
       // Stage 2: monitor active video generation jobs.
+      if (isLockLost()) {
+        throw new Error('Worker scheduler lock was lost.');
+      }
+
       try {
         cycle.videos = await monitorActiveVideos(
           monitorLimit
@@ -210,6 +225,10 @@ async function runWorkerCycle(options = {}) {
       }
 
       // Stage 3: monitor active final render jobs.
+      if (isLockLost()) {
+        throw new Error('Worker scheduler lock was lost.');
+      }
+
       try {
         cycle.renders = await monitorActiveRenders(
           monitorLimit
