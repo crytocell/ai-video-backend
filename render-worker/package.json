@@ -1,0 +1,20 @@
+
+{
+  "name": "flow-ai-render-worker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "FFmpeg rendering worker for Flow AI Studio",
+  "main": "src/server.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "helmet": "^8.0.0",
+    "cors": "^2.8.5"
+  }
+}
