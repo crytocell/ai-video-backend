@@ -7,7 +7,7 @@ const {
 
 const {
   runWorkerCycle
-} = require('../../src/worker/workerScheduler');
+} = require('../../src/workers/workerScheduler');
 
 exports.handler = async function (event) {
   if (event.httpMethod !== 'POST') {
@@ -33,13 +33,14 @@ exports.handler = async function (event) {
     });
 
     return {
-      statusCode: 200,
+      statusCode: result.success === false ? 500 : 200,
       headers: {
         'Content-Type': 'application/json',
         'Cache-Control': 'no-store'
       },
       body: JSON.stringify(result)
     };
+
   } catch (error) {
     console.error(
       'Background worker cycle failed:',
