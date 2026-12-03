@@ -1,9 +1,13 @@
 
-const router = require('express').Router();
+'use strict';
+
+const express = require('express');
+
+const router = express.Router();
 
 const {
   createCharacter,
-  getCharacters,
+  getProjectCharacters,
   getCharacter,
   updateCharacter,
   deleteCharacter
@@ -11,17 +15,22 @@ const {
 
 const { protect } = require('../middleware/auth');
 
+// All character routes require authentication.
 router.use(protect);
 
-// Create a character
+// Create a character.
 router.post('/', createCharacter);
 
-// Get all characters belonging to a project
-router.get('/project/:projectId', getCharacters);
+// List characters belonging to a project.
+router.get('/project/:projectId', getProjectCharacters);
 
-// Get, update, or delete one character
+// Get one character.
 router.get('/:characterId', getCharacter);
+
+// Update a character.
 router.put('/:characterId', updateCharacter);
+
+// Delete a character.
 router.delete('/:characterId', deleteCharacter);
 
 module.exports = router;
