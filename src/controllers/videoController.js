@@ -9,7 +9,18 @@ const JOBS_TABLE = 'GENERATION_JOBS';
 
 const MAX_PROMPT_LENGTH = 5000;
 const MAX_SCENE_DURATION = 8.5;
-const ALLOWED_ASPECT_RATIOS = ['16:9', '9:16', '1:1'];
+const MAX_VIDEO_DURATION = 30;
+const MAX_SCENES = 10;
+
+const ALLOWED_ASPECT_RATIOS = [
+  '16:9',
+  '9:16',
+  '1:1'
+];
+
+// ============================================
+// HELPERS
+// ============================================
 
 function escapeFormulaValue(value) {
   return String(value)
@@ -46,10 +57,22 @@ async function findUserProject(projectId, userId) {
     `{UserId}='${escapeFormulaValue(userId)}')`;
 
   const records = await getTable(PROJECTS_TABLE)
-    .select({ filterByFormula: formula, maxRecords: 1 })
+    .select({
+      filterByFormula: formula,
+      maxRecords: 1
+    })
     .firstPage();
 
-  return records[0] || null;
+  const project = records[0] || null;
+
+  if (
+    project &&
+    String(field(project, 'Status') || 'Active').toLowerCase() !== 'active'
+  ) {
+    return null;
+  }
+
+  return project;
 }
 
 async function findUserScene(sceneId, projectId, userId) {
@@ -59,7 +82,10 @@ async function findUserScene(sceneId, projectId, userId) {
     `{UserId}='${escapeFormulaValue(userId)}')`;
 
   const records = await getTable(SCENES_TABLE)
-    .select({ filterByFormula: formula, maxRecords: 1 })
+    .select({
+      filterByFormula: formula,
+      maxRecords: 1
+    })
     .firstPage();
 
   return records[0] || null;
@@ -71,14 +97,96 @@ async function findUserJob(jobId, userId) {
     `{UserId}='${escapeFormulaValue(userId)}')`;
 
   const records = await getTable(JOBS_TABLE)
-    .select({ filterByFormula: formula, maxRecords: 1 })
+    .select({
+      filterByFormula: formula,
+      maxRecords: 1
+    })
     .firstPage();
 
   return records[0] || null;
 }
 
+async function getProjectScenes(projectId, userId) {
+  const formula =
+    `AND({UserId}='${escapeFormulaValue(userId)}', ` +
+    `{ProjectId}='${escapeFormulaValue(projectId)}')`;
+
+  return getTable(SCENES_TABLE)
+    .select({
+      filterByFormula: formula,
+      fields: [
+        'UserId',
+        'ProjectId',
+        'SceneNumber',
+        'Duration'
+      ],
+      pageSize: 100
+    })
+    .all();
+}
+
+async function findIdempotentJob(idempotencyKey, userId) {
+  const formula =
+    `AND({UserId}='${escapeFormulaValue(userId)}', ` +
+    `{IdempotencyKey}='${escapeFormulaValue(idempotencyKey)}')`;
+
+  const records = await getTable(JOBS_TABLE)
+    .select({
+      filterByFormula: formula,
+      maxRecords: 1
+    })
+    .firstPage();
+
+  return records[0] || null;
+}
+
+function matchesGenerationRequest(
+  existingJob,
+  {
+    projectId,
+    sceneId,
+    prompt,
+    duration,
+    aspectRatio
+  }
+) {
+  const payloadValue = field(existingJob, 'InputPayload');
+
+  let payload = {};
+
+  try {
+    payload = typeof payloadValue === 'string'
+      ? JSON.parse(payloadValue)
+      : payloadValue || {};
+  } catch {
+    return false;
+  }
+
+  return (
+    String(field(existingJob, 'ProjectId')) === String(projectId) &&
+    String(field(existingJob, 'SceneId')) === String(sceneId) &&
+    String(payload.prompt || field(existingJob, 'Prompt') || '').trim() === prompt &&
+    Number(payload.duration || field(existingJob, 'Duration')) === duration &&
+    String(payload.aspectRatio || field(existingJob, 'AspectRatio') || '16:9') === aspectRatio
+  );
+}
+
+// ============================================
+// GENERATE VIDEO
+// POST /api/videos/generate
+// ============================================
+
 async function generateVideo(req, res, next) {
   try {
+    const userId = req.user?.id;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication required.'
+      });
+    }
+
     const {
       projectId,
       sceneId,
@@ -94,21 +202,26 @@ async function generateVideo(req, res, next) {
       });
     }
 
-    if (typeof prompt !== 'string' || !prompt.trim()) {
+    if (
+      typeof prompt !== 'string' ||
+      !prompt.trim()
+    ) {
       return res.status(400).json({
         success: false,
         message: 'Prompt must be a non-empty string.'
       });
     }
 
-    if (prompt.trim().length > MAX_PROMPT_LENGTH) {
+    const cleanPrompt = prompt.trim();
+
+    if (cleanPrompt.length > MAX_PROMPT_LENGTH) {
       return res.status(400).json({
         success: false,
         message: `Prompt cannot exceed ${MAX_PROMPT_LENGTH} characters.`
       });
     }
 
-    const numericDuration = Number(duration || 5);
+    const numericDuration = Number(duration ?? 5);
     const ratio = aspectRatio || '16:9';
 
     if (
@@ -129,7 +242,11 @@ async function generateVideo(req, res, next) {
       });
     }
 
-    const project = await findUserProject(projectId, req.user.id);
+    // Verify project ownership.
+    const project = await findUserProject(
+      projectId,
+      userId
+    );
 
     if (!project) {
       return res.status(404).json({
@@ -138,10 +255,11 @@ async function generateVideo(req, res, next) {
       });
     }
 
+    // Verify scene ownership and project association.
     const scene = await findUserScene(
       sceneId,
       projectId,
-      req.user.id
+      userId
     );
 
     if (!scene) {
@@ -151,38 +269,87 @@ async function generateVideo(req, res, next) {
       });
     }
 
+    // Check the complete project duration.
+    // The requested duration replaces the current
+    // duration of the scene being generated.
+    const projectScenes = await getProjectScenes(
+      projectId,
+      userId
+    );
+
+    if (projectScenes.length > MAX_SCENES) {
+      return res.status(400).json({
+        success: false,
+        message: `A project cannot contain more than ${MAX_SCENES} scenes.`
+      });
+    }
+
+    const otherScenesDuration = projectScenes.reduce(
+      (total, projectScene) => {
+        if (projectScene.id === scene.id) {
+          return total;
+        }
+
+        return total + (
+          Number(field(projectScene, 'Duration')) || 0
+        );
+      },
+      0
+    );
+
+    if (
+      otherScenesDuration + numericDuration >
+      MAX_VIDEO_DURATION
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: `The complete video cannot exceed ${MAX_VIDEO_DURATION} seconds.`
+      });
+    }
+
+    // Validate optional idempotency key.
     const idempotencyKey =
       req.get('Idempotency-Key') ||
-      req.body.idempotencyKey ||
+      req.body?.idempotencyKey ||
       null;
 
-    if (idempotencyKey) {
+    if (idempotencyKey !== null) {
       if (
         typeof idempotencyKey !== 'string' ||
+        !idempotencyKey.trim() ||
         idempotencyKey.length > 128
       ) {
         return res.status(400).json({
           success: false,
-          message: 'Idempotency key must be 128 characters or fewer.'
+          message: 'Idempotency key must be a non-empty string of 128 characters or fewer.'
         });
       }
 
-      const duplicateFormula =
-        `AND({UserId}='${escapeFormulaValue(req.user.id)}', ` +
-        `{IdempotencyKey}='${escapeFormulaValue(idempotencyKey)}')`;
+      const existingJob = await findIdempotentJob(
+        idempotencyKey,
+        userId
+      );
 
-      const duplicates = await getTable(JOBS_TABLE)
-        .select({
-          filterByFormula: duplicateFormula,
-          maxRecords: 1
-        })
-        .firstPage();
+      if (existingJob) {
+        if (
+          !matchesGenerationRequest(existingJob, {
+            projectId,
+            sceneId,
+            prompt: cleanPrompt,
+            duration: numericDuration,
+            aspectRatio: ratio
+          })
+        ) {
+          return res.status(409).json({
+            success: false,
+            message: 'This idempotency key has already been used for a different generation request.'
+          });
+        }
 
-      if (duplicates.length) {
         return res.status(200).json({
           success: true,
           message: 'This request has already been submitted.',
-          data: serializeJob(duplicates[0])
+          data: serializeJob(existingJob)
         });
       }
     }
@@ -190,7 +357,7 @@ async function generateVideo(req, res, next) {
     const createdAt = new Date().toISOString();
 
     const inputPayload = {
-      prompt: prompt.trim(),
+      prompt: cleanPrompt,
       duration: numericDuration,
       aspectRatio: ratio,
       projectId,
@@ -199,13 +366,13 @@ async function generateVideo(req, res, next) {
 
     const jobFields = {
       Name: `Video generation - ${scene.id}`,
-      UserId: req.user.id,
+      UserId: userId,
       ProjectId: projectId,
       SceneId: scene.id,
       JobType: 'video',
       Provider: 'auto',
       Model: 'auto',
-      Prompt: prompt.trim(),
+      Prompt: cleanPrompt,
       Duration: numericDuration,
       AspectRatio: ratio,
       Status: 'Queued',
@@ -230,14 +397,32 @@ async function generateVideo(req, res, next) {
       message: 'Video generation request added to the queue.',
       data: serializeJob(job)
     });
+
   } catch (error) {
     next(error);
   }
 }
 
+// ============================================
+// GET VIDEO JOB
+// GET /api/videos/jobs/:jobId
+// ============================================
+
 async function getVideoJob(req, res, next) {
   try {
-    const job = await findUserJob(req.params.jobId, req.user.id);
+    const userId = req.user?.id;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication required.'
+      });
+    }
+
+    const job = await findUserJob(
+      req.params.jobId,
+      userId
+    );
 
     if (!job) {
       return res.status(404).json({
@@ -250,16 +435,33 @@ async function getVideoJob(req, res, next) {
       success: true,
       data: serializeJob(job)
     });
+
   } catch (error) {
     next(error);
   }
 }
 
+// ============================================
+// GET PROJECT VIDEO JOBS
+// GET /api/videos/project/:projectId/jobs
+// ============================================
+
 async function getProjectVideoJobs(req, res, next) {
   try {
+    const userId = req.user?.id;
     const { projectId } = req.params;
 
-    const project = await findUserProject(projectId, req.user.id);
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication required.'
+      });
+    }
+
+    const project = await findUserProject(
+      projectId,
+      userId
+    );
 
     if (!project) {
       return res.status(404).json({
@@ -269,14 +471,19 @@ async function getProjectVideoJobs(req, res, next) {
     }
 
     const formula =
-      `AND({UserId}='${escapeFormulaValue(req.user.id)}', ` +
+      `AND({UserId}='${escapeFormulaValue(userId)}', ` +
       `{ProjectId}='${escapeFormulaValue(projectId)}', ` +
       `{JobType}='video')`;
 
     const records = await getTable(JOBS_TABLE)
       .select({
         filterByFormula: formula,
-        sort: [{ field: 'CreatedAt', direction: 'desc' }],
+        sort: [
+          {
+            field: 'CreatedAt',
+            direction: 'desc'
+          }
+        ],
         maxRecords: 100
       })
       .all();
@@ -286,14 +493,32 @@ async function getProjectVideoJobs(req, res, next) {
       count: records.length,
       data: records.map(serializeJob)
     });
+
   } catch (error) {
     next(error);
   }
 }
 
+// ============================================
+// CANCEL VIDEO JOB
+// DELETE /api/videos/jobs/:jobId
+// ============================================
+
 async function cancelVideoJob(req, res, next) {
   try {
-    const job = await findUserJob(req.params.jobId, req.user.id);
+    const userId = req.user?.id;
+
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: 'Authentication required.'
+      });
+    }
+
+    const job = await findUserJob(
+      req.params.jobId,
+      userId
+    );
 
     if (!job) {
       return res.status(404).json({
@@ -321,10 +546,15 @@ async function cancelVideoJob(req, res, next) {
       message: 'Queued generation job cancelled.',
       data: serializeJob(updated)
     });
+
   } catch (error) {
     next(error);
   }
 }
+
+// ============================================
+// EXPORTS
+// ============================================
 
 module.exports = {
   generateVideo,
