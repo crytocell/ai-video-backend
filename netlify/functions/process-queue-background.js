@@ -2,21 +2,20 @@
 'use strict';
 
 const {
-  runWorkerCycle
-} = require('../../src/workers/workerScheduler');
-
-const {
   requireWorkerSecret
 } = require('../../src/utils/workerAuth');
 
-exports.handler = async (event) => {
-  // Only POST requests are accepted.
+const {
+  runWorkerCycle
+} = require('../../src/workers/workerScheduler');
+
+exports.handler = async function (event) {
   if (event.httpMethod !== 'POST') {
     return {
       statusCode: 405,
       headers: {
         'Content-Type': 'application/json',
-        Allow: 'POST'
+        'Allow': 'POST'
       },
       body: JSON.stringify({
         success: false,
@@ -25,49 +24,41 @@ exports.handler = async (event) => {
     };
   }
 
-  // Protect the worker endpoint.
-  const authResult = requireWorkerSecret(event);
-
-  if (!authResult || authResult.success === false) {
-    return {
-      statusCode: 401,
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        success: false,
-        message: 'Unauthorized worker request.'
-      })
-    };
-  }
-
   try {
+    requireWorkerSecret(event);
+
     const result = await runWorkerCycle({
       monitorLimit: 5
     });
 
     return {
-      statusCode: 200,
+      statusCode: result.success ? 200 : 500,
       headers: {
         'Content-Type': 'application/json',
         'Cache-Control': 'no-store'
       },
-      body: JSON.stringify(result)
+      body: JSON.stringify({
+        success: result.success,
+        message: result.success
+          ? 'Worker cycle completed.'
+          : 'Worker cycle completed with errors.',
+        result
+      })
     };
   } catch (error) {
-    console.error(
-      '[ProcessQueueBackground]',
-      error
-    );
+    const statusCode = error.statusCode || 500;
 
     return {
-      statusCode: 500,
+      statusCode,
       headers: {
-        'Content-Type': 'application/json'
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store'
       },
       body: JSON.stringify({
         success: false,
-        message: 'Worker cycle failed.'
+        message: statusCode === 401
+          ? 'Worker authentication failed.'
+          : 'Worker execution failed.'
       })
     };
   }
