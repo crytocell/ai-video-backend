@@ -10,12 +10,12 @@ const {
 } = require('./jobWorker');
 
 const {
-  monitorVideo
+  monitorVideoLocked
 } = require('./videoStatusMonitor');
 
 const {
   monitorRender
-} = require('../workers/renderStatusMonitor');
+} = require('./renderStatusMonitor');
 
 const {
   withLock
@@ -33,10 +33,7 @@ function normalizeLimit(value) {
 
   return Math.max(
     1,
-    Math.min(
-      MAX_MONITOR_LIMIT,
-      Math.floor(parsed)
-    )
+    Math.min(MAX_MONITOR_LIMIT, Math.floor(parsed))
   );
 }
 
@@ -48,19 +45,12 @@ function parseJob(record) {
   return jobQueue.formatJob(record);
 }
 
-async function getActiveJobs(
-  jobType,
-  limit = DEFAULT_MONITOR_LIMIT
-) {
+async function getActiveJobs(jobType, limit = DEFAULT_MONITOR_LIMIT) {
   const allowedTypes = ['video', 'render'];
 
   if (!allowedTypes.includes(jobType)) {
-    throw new Error(
-      `Unsupported monitored job type: ${jobType}`
-    );
+    throw new Error(`Unsupported monitored job type: ${jobType}`);
   }
-
-  const safeLimit = normalizeLimit(limit);
 
   const table = getTable(TABLES.GENERATION_JOBS);
 
@@ -73,19 +63,13 @@ async function getActiveJobs(
         direction: 'asc'
       }
     ],
-    maxRecords: safeLimit
+    maxRecords: normalizeLimit(limit)
   }).all();
 
-  return records
-    .map(parseJob)
-    .filter(Boolean);
+  return records.map(parseJob).filter(Boolean);
 }
 
-async function monitorJobs(
-  jobs,
-  monitorFunction,
-  jobType
-) {
+async function monitorJobs(jobs, monitorFunction, jobType) {
   const results = [];
   const errors = [];
 
@@ -109,7 +93,6 @@ async function monitorJobs(
         error: message
       });
 
-      // Leave the job available for another monitoring attempt.
       try {
         await jobQueue.updateJob(job.id, {
           workerHeartbeatAt: new Date().toISOString()
@@ -118,10 +101,9 @@ async function monitorJobs(
         errors.push({
           jobId: job.id,
           jobType,
-          error:
-            `Could not update worker heartbeat: ${
-              updateError?.message || 'Unknown error'
-            }`
+          error: `Could not update worker heartbeat: ${
+            updateError?.message || 'Unknown error'
+          }`
         });
       }
     }
@@ -134,28 +116,18 @@ async function monitorJobs(
   };
 }
 
-async function monitorActiveVideos(
-  limit = DEFAULT_MONITOR_LIMIT
-) {
-  const jobs = await getActiveJobs(
-    'video',
-    limit
-  );
+async function monitorActiveVideos(limit = DEFAULT_MONITOR_LIMIT) {
+  const jobs = await getActiveJobs('video', limit);
 
   return monitorJobs(
     jobs,
-    monitorVideo,
+    monitorVideoLocked,
     'video'
   );
 }
 
-async function monitorActiveRenders(
-  limit = DEFAULT_MONITOR_LIMIT
-) {
-  const jobs = await getActiveJobs(
-    'render',
-    limit
-  );
+async function monitorActiveRenders(limit = DEFAULT_MONITOR_LIMIT) {
+  const jobs = await getActiveJobs('render', limit);
 
   return monitorJobs(
     jobs,
@@ -165,18 +137,14 @@ async function monitorActiveRenders(
 }
 
 async function runWorkerCycle(options = {}) {
-  const monitorLimit = normalizeLimit(
-    options.monitorLimit
-  );
+  const monitorLimit = normalizeLimit(options.monitorLimit);
 
   return withLock(
     'global-worker-scheduler',
     async ({ isLockLost }) => {
-      const startedAt = new Date().toISOString();
-
       const cycle = {
         success: true,
-        startedAt,
+        startedAt: new Date().toISOString(),
         finishedAt: null,
         queuedJob: null,
         videos: {
@@ -192,7 +160,6 @@ async function runWorkerCycle(options = {}) {
         errors: []
       };
 
-      // Stage 1: process one queued job.
       if (isLockLost()) {
         throw new Error('Worker scheduler lock was lost.');
       }
@@ -202,42 +169,33 @@ async function runWorkerCycle(options = {}) {
       } catch (error) {
         cycle.errors.push({
           stage: 'queue',
-          error:
-            error?.message || 'Queued job processing failed.'
+          error: error?.message || 'Queued job processing failed.'
         });
       }
 
-      // Stage 2: monitor active video generation jobs.
       if (isLockLost()) {
         throw new Error('Worker scheduler lock was lost.');
       }
 
       try {
-        cycle.videos = await monitorActiveVideos(
-          monitorLimit
-        );
+        cycle.videos = await monitorActiveVideos(monitorLimit);
       } catch (error) {
         cycle.errors.push({
           stage: 'video-monitor',
-          error:
-            error?.message || 'Video monitoring failed.'
+          error: error?.message || 'Video monitoring failed.'
         });
       }
 
-      // Stage 3: monitor active final render jobs.
       if (isLockLost()) {
         throw new Error('Worker scheduler lock was lost.');
       }
 
       try {
-        cycle.renders = await monitorActiveRenders(
-          monitorLimit
-        );
+        cycle.renders = await monitorActiveRenders(monitorLimit);
       } catch (error) {
         cycle.errors.push({
           stage: 'render-monitor',
-          error:
-            error?.message || 'Render monitoring failed.'
+          error: error?.message || 'Render monitoring failed.'
         });
       }
 
