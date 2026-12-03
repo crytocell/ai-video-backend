@@ -2,72 +2,48 @@
 'use strict';
 
 const crypto = require('crypto');
-const env = require('../config/env');
 
-function getHeader(event, name) {
-  const headers = event?.headers || {};
-  const target = name.toLowerCase();
+function verifyWorkerSecret(providedSecret) {
+  const expectedSecret = process.env.WORKER_SECRET;
 
-  for (const [key, value] of Object.entries(headers)) {
-    if (key.toLowerCase() === target) {
-      return String(value || '').trim();
-    }
+  if (
+    typeof expectedSecret !== 'string' ||
+    expectedSecret.length < 32 ||
+    typeof providedSecret !== 'string'
+  ) {
+    return false;
   }
 
-  return '';
-}
+  const expectedBuffer = Buffer.from(expectedSecret, 'utf8');
+  const providedBuffer = Buffer.from(providedSecret, 'utf8');
 
-function unauthorized(message = 'Worker authentication required.') {
-  const error = new Error(message);
-  error.statusCode = 401;
-  return error;
-}
-
-function safeCompare(provided, expected) {
-  const providedBuffer = Buffer.from(provided, 'utf8');
-  const expectedBuffer = Buffer.from(expected, 'utf8');
-
-  if (providedBuffer.length !== expectedBuffer.length) {
+  if (expectedBuffer.length !== providedBuffer.length) {
     return false;
   }
 
   return crypto.timingSafeEqual(
-    providedBuffer,
-    expectedBuffer
+    expectedBuffer,
+    providedBuffer
   );
 }
 
 function requireWorkerSecret(event) {
-  const expectedSecret = String(
-    env.WORKER_SECRET || ''
-  ).trim();
+  const headers = event?.headers || {};
 
-  if (!expectedSecret) {
-    const error = new Error(
-      'WORKER_SECRET is not configured on the server.'
-    );
+  const providedSecret =
+    headers['x-worker-secret'] ||
+    headers['X-Worker-Secret'];
 
-    error.statusCode = 500;
+  if (!verifyWorkerSecret(providedSecret)) {
+    const error = new Error('Worker authentication failed.');
+    error.statusCode = 401;
     throw error;
-  }
-
-  const providedSecret = getHeader(
-    event,
-    'x-worker-secret'
-  );
-
-  if (!providedSecret) {
-    throw unauthorized();
-  }
-
-  if (!safeCompare(providedSecret, expectedSecret)) {
-    throw unauthorized('Invalid worker authentication.');
   }
 
   return true;
 }
 
 module.exports = {
-  getHeader,
+  verifyWorkerSecret,
   requireWorkerSecret
 };
