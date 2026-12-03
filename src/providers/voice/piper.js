@@ -1,129 +1,247 @@
 
-const WORKER_TIMEOUT_MS = 120000;
-const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
+'use strict';
 
-function getWorkerConfig() {
-  const endpoint = process.env.PIPER_WORKER_URL;
-  const secret = process.env.WORKER_SECRET;
+const env = require('../../config/env');
 
-  if (!endpoint) {
-    const error = new Error('Piper speech worker is not configured.');
-    error.statusCode = 503;
-    throw error;
+const DEFAULT_TIMEOUT = 120000;
+const MAX_TEXT_LENGTH = 3000;
+
+const ALLOWED_ACCENTS = [
+  'American',
+  'British'
+];
+
+const ALLOWED_LANGUAGES = [
+  'English'
+];
+
+// ============================================
+// HELPERS
+// ============================================
+
+function normalizeAccent(accent) {
+  const match = ALLOWED_ACCENTS.find(
+    item => item.toLowerCase() === String(accent || '').toLowerCase()
+  );
+
+  return match || null;
+}
+
+function normalizeLanguage(language) {
+  const match = ALLOWED_LANGUAGES.find(
+    item => item.toLowerCase() === String(language || '').toLowerCase()
+  );
+
+  return match || null;
+}
+
+function normalizeSettings(settings = {}) {
+  return {
+    speed: Math.min(
+      2,
+      Math.max(0.5, Number(settings.speed) || 1)
+    ),
+    pitch: Math.min(
+      12,
+      Math.max(-12, Number(settings.pitch) || 0)
+    ),
+    volume: Math.min(
+      1,
+      Math.max(0, Number(settings.volume ?? 1))
+    )
+  };
+}
+
+function getWorkerUrl() {
+  const url = String(env.PIPER_WORKER_URL || '').trim();
+
+  if (!url) {
+    throw new Error(
+      'Piper voice worker is not configured.'
+    );
   }
 
-  let parsedUrl;
+  return url.replace(/\/+$/, '');
+}
 
-  try {
-    parsedUrl = new URL(endpoint);
-  } catch {
-    throw new Error('Piper worker URL is invalid.');
-  }
+function getTimeout() {
+  const timeout = Number(env.PROVIDER_TIMEOUT_MS);
 
-  if (parsedUrl.protocol !== 'https:' && parsedUrl.hostname !== 'localhost') {
-    throw new Error('Piper worker must use HTTPS.');
-  }
-
-  return { endpoint: parsedUrl.toString(), secret };
+  return Number.isFinite(timeout) && timeout > 0
+    ? timeout
+    : DEFAULT_TIMEOUT;
 }
 
 function decodeAudio(base64) {
   if (typeof base64 !== 'string' || !base64.trim()) {
-    throw new Error('Piper worker returned no audio data.');
+    throw new Error(
+      'Piper worker returned an empty audio file.'
+    );
   }
 
   const buffer = Buffer.from(base64, 'base64');
 
-  if (!buffer.length || buffer.length > MAX_AUDIO_BYTES) {
-    throw new Error('Piper audio output is empty or exceeds the size limit.');
-  }
-
-  // Reject malformed base64 rather than accepting silently corrupted audio.
-  if (buffer.toString('base64') !== base64.replace(/\s/g, '')) {
-    throw new Error('Piper worker returned invalid audio encoding.');
+  if (!buffer.length) {
+    throw new Error(
+      'Piper worker returned invalid audio data.'
+    );
   }
 
   return buffer;
 }
 
-async function generateSpeech(request) {
-  const config = getWorkerConfig();
+// ============================================
+// GENERATE SPEECH
+// ============================================
 
+async function generateSpeech({
+  text,
+  language = 'English',
+  accent = 'American',
+  voiceModel,
+  settings = {},
+  outputFormat = 'wav'
+} = {}) {
+  if (
+    typeof text !== 'string' ||
+    !text.trim() ||
+    text.length > MAX_TEXT_LENGTH
+  ) {
+    throw new Error(
+      `Speech text must contain between 1 and ${MAX_TEXT_LENGTH} characters.`
+    );
+  }
+
+  const normalizedAccent = normalizeAccent(accent);
+  const normalizedLanguage = normalizeLanguage(language);
+
+  if (!normalizedAccent) {
+    throw new Error(
+      'Only American and British accents are supported.'
+    );
+  }
+
+  if (!normalizedLanguage) {
+    throw new Error(
+      'Unsupported voice language.'
+    );
+  }
+
+  if (outputFormat !== 'wav') {
+    throw new Error(
+      'Piper worker currently supports WAV output only.'
+    );
+  }
+
+  if (
+    voiceModel !== undefined &&
+    (
+      typeof voiceModel !== 'string' ||
+      voiceModel.length > 150
+    )
+  ) {
+    throw new Error('Invalid voice model.');
+  }
+
+  const workerUrl = getWorkerUrl();
   const controller = new AbortController();
 
   const timeout = setTimeout(
     () => controller.abort(),
-    WORKER_TIMEOUT_MS
+    getTimeout()
   );
+
+  const payload = {
+    text: text.trim(),
+    language: normalizedLanguage,
+    accent: normalizedAccent,
+    voiceModel: voiceModel || undefined,
+    settings: normalizeSettings(settings),
+    outputFormat: 'wav'
+  };
 
   try {
     const headers = {
-      'Content-Type': 'application/json'
+      'Content-Type': 'application/json',
+      'Accept': 'application/json'
     };
 
-    if (config.secret) {
-      headers['X-Worker-Secret'] = config.secret;
+    if (env.WORKER_SECRET) {
+      headers['X-Worker-Secret'] = env.WORKER_SECRET;
     }
 
-    const response = await fetch(config.endpoint, {
+    const response = await fetch(workerUrl, {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        text: request.text,
-        language: request.language,
-        accent: request.accent,
-        voiceModel: request.voiceModel,
-        settings: request.settings,
-        outputFormat: 'wav'
-      }),
-      signal: controller.signal,
-      redirect: 'error'
+      body: JSON.stringify(payload),
+      signal: controller.signal
     });
 
+    const responseText = await response.text();
+
+    let result;
+
+    try {
+      result = JSON.parse(responseText);
+    } catch {
+      throw new Error(
+        'Piper worker returned an invalid JSON response.'
+      );
+    }
+
     if (!response.ok) {
-      const error = new Error(
+      throw new Error(
+        result.message ||
+        result.error ||
         `Piper worker returned HTTP ${response.status}.`
       );
-
-      error.statusCode = response.status === 429 ? 429 : 502;
-      throw error;
     }
 
-    const data = await response.json();
-
-    if (!data.success || !data.audioBase64) {
-      throw new Error('Piper worker did not return a successful audio result.');
+    if (result.success === false) {
+      throw new Error(
+        result.message ||
+        result.error ||
+        'Piper speech generation failed.'
+      );
     }
 
-    const audio = decodeAudio(data.audioBase64);
+    const audioBase64 =
+      result.audioBase64 ||
+      result.audio ||
+      result.data?.audioBase64;
 
-    const contentType = data.contentType || 'audio/wav';
-
-    if (contentType !== 'audio/wav') {
-      throw new Error('Piper worker returned an unsupported audio format.');
-    }
+    const audioBuffer = decodeAudio(audioBase64);
 
     return {
-      audio,
-      contentType,
-      duration: Number.isFinite(Number(data.duration))
-        ? Number(data.duration)
-        : null
+      success: true,
+      buffer: audioBuffer,
+      contentType: result.contentType || 'audio/wav',
+      format: 'wav',
+      duration: Number(result.duration) || null,
+      voiceId: result.voiceId || voiceModel || null,
+      accent: normalizedAccent,
+      language: normalizedLanguage
     };
+
   } catch (error) {
     if (error.name === 'AbortError') {
-      const timeoutError = new Error('Piper speech generation timed out.');
-      timeoutError.statusCode = 504;
-      throw timeoutError;
+      throw new Error('Piper voice generation timed out.');
     }
 
     throw error;
+
   } finally {
     clearTimeout(timeout);
   }
 }
 
+// ============================================
+// EXPORTS
+// ============================================
+
 module.exports = {
-  name: 'piper',
-  generateSpeech
+  generateSpeech,
+  normalizeAccent,
+  normalizeLanguage,
+  normalizeSettings
 };
