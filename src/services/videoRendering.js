@@ -6,6 +6,7 @@ const renderWorker = require('../providers/video/renderWorker');
 const MAX_SCENES = 10;
 const MAX_TOTAL_DURATION = 30;
 const MAX_SCENE_DURATION = 8.5;
+const MAX_AUDIO_TRACKS_PER_SCENE = 20;
 
 const ALLOWED_ASPECT_RATIOS = [
   '16:9',
@@ -46,7 +47,22 @@ function getSceneNumber(scene, index) {
   );
 }
 
-function validateStorageKey(key, label) {
+function validateUserId(userId) {
+  if (
+    typeof userId !== 'string' ||
+    !userId.trim() ||
+    userId.length > 200 ||
+    userId.includes('/') ||
+    userId.includes('\\') ||
+    userId.includes('\0')
+  ) {
+    throw new Error('Invalid render user ID.');
+  }
+
+  return userId.trim();
+}
+
+function validateStorageKey(key, label, userId) {
   if (
     typeof key !== 'string' ||
     !key.trim() ||
@@ -59,9 +75,17 @@ function validateStorageKey(key, label) {
       `${label} must contain a valid storage key.`
     );
   }
+
+  if (!key.startsWith(`${userId}/`)) {
+    throw new Error(
+      `${label} does not belong to this user.`
+    );
+  }
+
+  return key;
 }
 
-function validateScene(scene, index) {
+function validateScene(scene, index, userId) {
   if (
     !scene ||
     typeof scene !== 'object' ||
@@ -84,11 +108,10 @@ function validateScene(scene, index) {
     );
   }
 
-  const videoStorageKey = getStorageKey(scene);
-
-  validateStorageKey(
-    videoStorageKey,
-    `Scene ${index + 1} video`
+  const videoStorageKey = validateStorageKey(
+    getStorageKey(scene),
+    `Scene ${index + 1} video`,
+    userId
   );
 
   const audioTracks = scene.audioTracks || [];
@@ -99,37 +122,72 @@ function validateScene(scene, index) {
     );
   }
 
-  for (let i = 0; i < audioTracks.length; i += 1) {
-    const track = audioTracks[i];
-
-    if (
-      !track ||
-      typeof track !== 'object' ||
-      Array.isArray(track)
-    ) {
-      throw new Error(
-        `Scene ${index + 1} audio track ${i + 1} is invalid.`
-      );
-    }
-
-    const audioKey =
-      track.storageKey ||
-      track.audioStorageKey ||
-      track.key;
-
-    validateStorageKey(
-      audioKey,
-      `Scene ${index + 1} audio track ${i + 1}`
+  if (audioTracks.length > MAX_AUDIO_TRACKS_PER_SCENE) {
+    throw new Error(
+      `Scene ${index + 1} cannot contain more than ${MAX_AUDIO_TRACKS_PER_SCENE} audio tracks.`
     );
   }
+
+  const normalizedAudioTracks = audioTracks.map(
+    (track, trackIndex) => {
+      if (
+        !track ||
+        typeof track !== 'object' ||
+        Array.isArray(track)
+      ) {
+        throw new Error(
+          `Scene ${index + 1} audio track ${trackIndex + 1} is invalid.`
+        );
+      }
+
+      const audioKey =
+        track.storageKey ||
+        track.audioStorageKey ||
+        track.key;
+
+      validateStorageKey(
+        audioKey,
+        `Scene ${index + 1} audio track ${trackIndex + 1}`,
+        userId
+      );
+
+      return track;
+    }
+  );
 
   return {
     ...scene,
     sceneNumber: getSceneNumber(scene, index),
     duration,
     videoStorageKey,
-    audioTracks
+    audioTracks: normalizedAudioTracks
   };
+}
+
+function validateBackgroundMusic(backgroundMusic, userId) {
+  if (backgroundMusic == null) {
+    return null;
+  }
+
+  if (
+    typeof backgroundMusic !== 'object' ||
+    Array.isArray(backgroundMusic)
+  ) {
+    throw new Error('Background music is invalid.');
+  }
+
+  const musicKey =
+    backgroundMusic.storageKey ||
+    backgroundMusic.audioStorageKey ||
+    backgroundMusic.key;
+
+  validateStorageKey(
+    musicKey,
+    'Background music',
+    userId
+  );
+
+  return backgroundMusic;
 }
 
 // ============================================
@@ -154,14 +212,7 @@ function buildRenderSpecification(payload) {
     throw new Error('Original Flow job ID is required.');
   }
 
-  const userId = payload.userId;
-
-  if (
-    typeof userId !== 'string' ||
-    !userId.trim()
-  ) {
-    throw new Error('Render user ID is required.');
-  }
+  const userId = validateUserId(payload.userId);
 
   const scenes = payload.scenes;
 
@@ -178,7 +229,7 @@ function buildRenderSpecification(payload) {
   }
 
   const normalizedScenes = scenes.map(
-    validateScene
+    (scene, index) => validateScene(scene, index, userId)
   );
 
   const totalDuration = normalizedScenes.reduce(
@@ -209,10 +260,15 @@ function buildRenderSpecification(payload) {
     throw new Error('Only MP4 output is supported.');
   }
 
+  const backgroundMusic = validateBackgroundMusic(
+    payload.backgroundMusic,
+    userId
+  );
+
   return {
     jobId: jobId.trim(),
     projectId: payload.projectId || null,
-    userId: userId.trim(),
+    userId,
 
     format,
     aspectRatio,
@@ -241,7 +297,7 @@ function buildRenderSpecification(payload) {
       transition: scene.transition || 'cut'
     })),
 
-    backgroundMusic: payload.backgroundMusic || null,
+    backgroundMusic,
 
     options: {
       subtitles: Boolean(payload.subtitles),
