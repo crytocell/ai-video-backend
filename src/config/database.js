@@ -5,27 +5,7 @@ const Airtable = require('airtable');
 const env = require('./env');
 
 // ============================================
-// AIRTABLE CONFIGURATION
-// ============================================
-
-const apiKey = env.AIRTABLE_API_KEY;
-const baseId = env.AIRTABLE_BASE_ID;
-
-if (apiKey) {
-  Airtable.configure({
-    apiKey
-  });
-}
-
-// Initialize the Airtable base.
-// Missing credentials are reported when the database is used,
-// rather than preventing unrelated files from loading.
-const base = baseId
-  ? Airtable.base(baseId)
-  : null;
-
-// ============================================
-// TABLE NAME MAPPING
+// TABLE NAMES
 // ============================================
 
 const TABLES = Object.freeze({
@@ -41,32 +21,43 @@ const TABLES = Object.freeze({
 });
 
 // ============================================
-// GET AIRTABLE TABLE
+// VALIDATE ENVIRONMENT
 // ============================================
 
-function getTable(name) {
-  if (!name || typeof name !== 'string') {
+if (!env.AIRTABLE_API_KEY) {
+  console.warn('[Database] AIRTABLE_API_KEY is not configured.');
+}
+
+if (!env.AIRTABLE_BASE_ID) {
+  console.warn('[Database] AIRTABLE_BASE_ID is not configured.');
+}
+
+// ============================================
+// AIRTABLE CONFIGURATION
+// ============================================
+
+Airtable.configure({
+  apiKey: env.AIRTABLE_API_KEY
+});
+
+const base = env.AIRTABLE_BASE_ID
+  ? Airtable.base(env.AIRTABLE_BASE_ID)
+  : null;
+
+// ============================================
+// GET TABLE
+// ============================================
+
+function getTable(tableName) {
+  if (!base) {
     throw new Error(
-      'A valid Airtable table name is required.'
+      'Airtable is not configured. Check AIRTABLE_BASE_ID.'
     );
   }
 
-  if (!apiKey || !baseId || !base) {
+  if (!Object.values(TABLES).includes(tableName)) {
     throw new Error(
-      'Airtable is not configured. Set AIRTABLE_API_KEY and AIRTABLE_BASE_ID.'
-    );
-  }
-
-  // Accept either a mapping key such as GENERATION_JOBS
-  // or an exact Airtable table name such as GenerationJobs.
-  const tableName = TABLES[name] ||
-    Object.values(TABLES).find(
-      value => value === name
-    );
-
-  if (!tableName) {
-    throw new Error(
-      `Unknown Airtable table: ${name}`
+      `Unknown Airtable table: ${tableName}`
     );
   }
 
@@ -78,16 +69,15 @@ function getTable(name) {
 // ============================================
 
 async function checkDatabase() {
-  try {
-    if (!apiKey || !baseId || !base) {
-      throw new Error(
-        'Missing AIRTABLE_API_KEY or AIRTABLE_BASE_ID.'
-      );
-    }
+  if (!env.AIRTABLE_API_KEY || !env.AIRTABLE_BASE_ID) {
+    throw new Error(
+      'Missing AIRTABLE_API_KEY or AIRTABLE_BASE_ID.'
+    );
+  }
 
-    // A small read verifies that Airtable credentials,
-    // base access, and the Users table are available.
-    await getTable('USERS')
+  try {
+    // Verify that the Users table exists and is accessible.
+    await getTable(TABLES.USERS)
       .select({
         maxRecords: 1
       })
@@ -95,22 +85,17 @@ async function checkDatabase() {
 
     return {
       success: true,
-      connected: true,
-      database: 'Airtable'
+      message: 'Airtable connection successful.'
     };
-
   } catch (error) {
     console.error(
-      '[Database] Airtable connection check failed:',
+      '[Database] Airtable connection failed:',
       error.message
     );
 
-    return {
-      success: false,
-      connected: false,
-      database: 'Airtable',
-      error: error.message
-    };
+    throw new Error(
+      `Airtable database connection failed: ${error.message}`
+    );
   }
 }
 
