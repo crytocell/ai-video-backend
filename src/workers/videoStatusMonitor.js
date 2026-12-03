@@ -113,7 +113,6 @@ function isPrivateHostname(hostname) {
 
   if (ipVersion === 4) {
     const parts = host.split('.').map(Number);
-
     const [a, b] = parts;
 
     return (
@@ -124,7 +123,7 @@ function isPrivateHostname(hostname) {
       (a === 172 && b >= 16 && b <= 31) ||
       (a === 192 && b === 168) ||
       (a === 100 && b >= 64 && b <= 127) ||
-      (a >= 224)
+      a >= 224
     );
   }
 
@@ -157,19 +156,16 @@ function validateOutputUrl(outputUrl, providerBaseUrl) {
   try {
     output = new URL(outputUrl);
     provider = new URL(providerBaseUrl);
-  } catch (error) {
+  } catch {
     throw new Error('Invalid video output URL.');
   }
 
-  if (output.protocol !== 'https:') {
+  if (
+    output.protocol !== 'https:' ||
+    provider.protocol !== 'https:'
+  ) {
     throw new Error(
-      'Video output must use HTTPS.'
-    );
-  }
-
-  if (provider.protocol !== 'https:') {
-    throw new Error(
-      'Configured video provider must use HTTPS.'
+      'Video output and provider endpoints must use HTTPS.'
     );
   }
 
@@ -200,23 +196,57 @@ function validateOutputUrl(outputUrl, providerBaseUrl) {
   return output.toString();
 }
 
+// Supports ordinary provider responses and nested Gradio results.
 function getOutputUrl(result = {}) {
-  const output = result.output;
-
-  if (typeof output === 'string') {
-    return output;
+  if (!result || typeof result !== 'object') {
+    return null;
   }
 
-  return (
-    result.outputUrl ||
-    result.videoUrl ||
-    result.downloadUrl ||
-    result.url ||
-    output?.url ||
-    output?.videoUrl ||
-    result.video?.url ||
-    null
-  );
+  if (typeof result.outputUrl === 'string') {
+    return result.outputUrl;
+  }
+
+  if (typeof result.videoUrl === 'string') {
+    return result.videoUrl;
+  }
+
+  if (typeof result.downloadUrl === 'string') {
+    return result.downloadUrl;
+  }
+
+  if (typeof result.url === 'string') {
+    return result.url;
+  }
+
+  if (typeof result.output === 'string') {
+    return result.output;
+  }
+
+  const nestedValues = [
+    result.video,
+    result.output,
+    result.data
+  ];
+
+  for (const value of nestedValues) {
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const found = getOutputUrl(item);
+
+        if (found) {
+          return found;
+        }
+      }
+    } else if (value && typeof value === 'object') {
+      const found = getOutputUrl(value);
+
+      if (found) {
+        return found;
+      }
+    }
+  }
+
+  return null;
 }
 
 function getVideoBase64(result = {}) {
@@ -254,10 +284,16 @@ function getContentType(result = {}) {
   const contentType = String(
     result.contentType ||
     result.mimeType ||
+    result.mime_type ||
     result.video?.contentType ||
+    result.video?.mime_type ||
     result.output?.contentType ||
+    result.output?.mime_type ||
     'video/mp4'
-  ).split(';')[0].trim().toLowerCase();
+  )
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
 
   if (!ALLOWED_VIDEO_TYPES.includes(contentType)) {
     throw new Error(
@@ -314,7 +350,10 @@ async function downloadProviderVideo(outputUrl, providerBaseUrl) {
 
   const contentType = String(
     response.headers.get('content-type') || ''
-  ).split(';')[0].trim().toLowerCase();
+  )
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
 
   if (!ALLOWED_VIDEO_TYPES.includes(contentType)) {
     throw new Error(
@@ -357,7 +396,7 @@ async function getSavedVideo(job) {
 
 async function getVideoData(result, adapter) {
   let buffer = getVideoBuffer(result);
-  let contentType = getContentType(result);
+  const contentType = getContentType(result);
 
   if (!buffer) {
     const base64 = getVideoBase64(result);
@@ -413,6 +452,17 @@ async function saveCompletedVideo(job, result = {}) {
   // Recover an earlier upload if the worker failed after storage.
   let saved = await getSavedVideo(job);
 
+  let storageKey = job.storageKey || null;
+
+  let contentType =
+    saved?.metadata?.contentType ||
+    saved?.metadata?.mimeType ||
+    null;
+
+  let fileSize =
+    saved?.metadata?.size ||
+    null;
+
   if (!saved || !saved.buffer) {
     const adapter = getProviderAdapter(job.provider);
 
@@ -421,36 +471,51 @@ async function saveCompletedVideo(job, result = {}) {
       adapter
     );
 
-    saved = await mediaService.saveMedia({
+    const fileExtension =
+      video.contentType === 'video/webm'
+        ? 'webm'
+        : 'mp4';
+
+    const uploaded = await mediaService.saveMedia({
       userId: job.userId,
       category: 'videos',
-      fileName: `flow-video-${job.id}.${video.contentType === 'video/webm' ? 'webm' : 'mp4'}`,
+      fileName: `flow-video-${job.id}.${fileExtension}`,
       contentType: video.contentType,
       buffer: video.buffer
     });
 
-    if (!saved || !saved.key) {
+    if (!uploaded || !uploaded.success || !uploaded.key) {
       throw new Error(
         'Unable to save generated video to storage.'
       );
     }
 
+    storageKey = uploaded.key;
+    contentType = uploaded.contentType || video.contentType;
+    fileSize = uploaded.size || video.size;
+
     // Save the storage key before registering the asset.
     await jobQueue.updateJob(job.id, {
-      storageKey: saved.key,
+      storageKey,
       workerHeartbeatAt: new Date().toISOString()
     });
 
-    job.storageKey = saved.key;
+    job.storageKey = storageKey;
+  }
+
+  if (!storageKey) {
+    throw new Error(
+      'Generated video has no valid storage key.'
+    );
   }
 
   // Avoid duplicate assets when a completion attempt is retried.
   let asset = await assetService.findGeneratedAsset({
-  jobId: job.id,
-  type: 'video',
-  name: assetName,
-  userId: job.userId
-});
+    jobId: job.id,
+    type: 'video',
+    name: assetName,
+    userId: job.userId
+  });
 
   if (!asset) {
     asset = await assetService.createGeneratedAsset({
@@ -460,12 +525,18 @@ async function saveCompletedVideo(job, result = {}) {
       jobId: job.id,
       sceneId: job.sceneId,
       type: 'video',
-      storageKey: job.storageKey || saved.key,
-      contentType: saved.contentType || 'video/mp4',
-      fileSize: saved.size || saved.buffer?.length || null,
+      storageKey,
+      contentType: contentType || 'video/mp4',
+      fileSize,
       duration: Number(job.duration) || null,
       provider: job.provider || 'unknown'
     });
+  }
+
+  if (!asset || !asset.id) {
+    throw new Error(
+      'Unable to register generated video asset.'
+    );
   }
 
   const completedAt = new Date().toISOString();
@@ -473,12 +544,12 @@ async function saveCompletedVideo(job, result = {}) {
   await jobQueue.updateJob(job.id, {
     status: 'Completed',
     progress: 100,
-    storageKey: job.storageKey || saved.key,
+    storageKey,
     outputPayload: {
       assetId: asset.id,
-      storageKey: job.storageKey || saved.key,
-      contentType: saved.contentType || 'video/mp4',
-      fileSize: saved.size || saved.buffer?.length || null
+      storageKey,
+      contentType: contentType || 'video/mp4',
+      fileSize
     },
     completedAt,
     workerHeartbeatAt: completedAt,
