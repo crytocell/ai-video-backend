@@ -3,13 +3,22 @@
 
 const env = require('../config/env');
 
-const PROVIDERS = {
+const PROVIDERS = Object.freeze({
   HUGGINGFACE: 'huggingface-ltx',
   LIGHTNING: 'lightning-worker'
-};
+});
+
+const HEALTH_TIMEOUT_MS = 10000;
 
 function isConfigured(url) {
-  return typeof url === 'string' && url.trim().length > 0;
+  return (
+    typeof url === 'string' &&
+    url.trim().length > 0
+  );
+}
+
+function normalizeEndpoint(url) {
+  return String(url || '').trim().replace(/\/+$/, '');
 }
 
 function getProviderConfigs() {
@@ -18,7 +27,8 @@ function getProviderConfigs() {
       id: PROVIDERS.HUGGINGFACE,
       name: 'Hugging Face LTX',
       endpoint: env.HF_VIDEO_SPACE_URL,
-      enabled: env.HF_GPU_ENABLED === true,
+      enabled: env.HF_GPU_ENABLED === true &&
+        isConfigured(env.HF_VIDEO_SPACE_URL),
       priority: 1,
       adapter: 'huggingfaceLtx'
     },
@@ -42,34 +52,35 @@ async function checkProviderHealth(provider) {
     };
   }
 
-  try {
-    const controller = new AbortController();
+  const controller = new AbortController();
 
-    const timeout = setTimeout(
-      () => controller.abort(),
-      10000
+  const timeout = setTimeout(() => {
+    controller.abort();
+  }, HEALTH_TIMEOUT_MS);
+
+  try {
+    const endpoint = normalizeEndpoint(
+      provider.endpoint
     );
 
-    try {
-      const response = await fetch(
-        `${provider.endpoint.replace(/\/+$/, '')}/health`,
-        {
-          method: 'GET',
-          signal: controller.signal,
-          headers: {
-            Accept: 'application/json'
-          }
+    const response = await fetch(
+      `${endpoint}/health`,
+      {
+        method: 'GET',
+        signal: controller.signal,
+        headers: {
+          Accept: 'application/json'
         }
-      );
+      }
+    );
 
-      return {
-        ...provider,
-        available: response.ok,
-        status: response.ok ? 'online' : 'unavailable'
-      };
-    } finally {
-      clearTimeout(timeout);
-    }
+    return {
+      ...provider,
+      available: response.ok,
+      status: response.ok
+        ? 'online'
+        : 'unavailable'
+    };
   } catch (error) {
     return {
       ...provider,
@@ -78,6 +89,8 @@ async function checkProviderHealth(provider) {
         ? 'timeout'
         : 'offline'
     };
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -98,10 +111,11 @@ async function selectGpuProvider() {
 
   if (!available.length) {
     const error = new Error(
-      'No video generation workers are currently available.'
+      'No video generation workers are currently available. Check provider configuration and worker health.'
     );
 
     error.statusCode = 503;
+
     throw error;
   }
 
@@ -115,8 +129,12 @@ async function getGpuStatus() {
   const providers = await getGpuProviders();
 
   return {
-    enabled: providers.some(provider => provider.enabled),
-    available: providers.some(provider => provider.available),
+    enabled: providers.some(
+      provider => provider.enabled
+    ),
+    available: providers.some(
+      provider => provider.available
+    ),
     providers: providers.map(provider => ({
       id: provider.id,
       name: provider.name,
