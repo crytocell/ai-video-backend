@@ -137,8 +137,12 @@ async function getAssetById(assetId) {
 
 async function getAssetsByJobId(jobId) {
   if (!jobId) {
-    throw new Error('Job ID is required.');
-  }
+  throw new Error('Job ID is required for asset lookup.');
+}
+
+if (!userId) {
+  throw new Error('User ID is required for asset lookup.');
+}
 
   const records = await getAssetsTable().select({
     filterByFormula:
