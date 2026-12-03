@@ -6,272 +6,454 @@ const { getTable } = require('../config/database');
 const SCENES_TABLE = 'SCENES';
 const PROJECTS_TABLE = 'PROJECTS';
 
-function getRecordValue(record, field) {
-  return record.fields?.[field] ?? null;
+const MAX_DESCRIPTION_LENGTH = 2000;
+const MAX_PROMPT_LENGTH = 5000;
+const MAX_SCENE_DURATION = 8.5;
+
+// ============================================
+// HELPERS
+// ============================================
+
+function getUserId(req) {
+  return req.user?.id || null;
 }
 
-function serializeScene(record) {
+function sendError(res, status, message) {
+  return res.status(status).json({
+    success: false,
+    message
+  });
+}
+
+function escapeFormulaString(value) {
+  return String(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'");
+}
+
+function formatScene(record) {
+  const fields = record.fields || {};
+
   return {
     id: record.id,
-    userId: getRecordValue(record, 'UserId'),
-    projectId: getRecordValue(record, 'ProjectId'),
-    sceneNumber: getRecordValue(record, 'SceneNumber'),
-    description: getRecordValue(record, 'Description'),
-    prompt: getRecordValue(record, 'Prompt'),
-    duration: getRecordValue(record, 'Duration'),
-    status: getRecordValue(record, 'Status'),
-    videoAssetId: getRecordValue(record, 'VideoAssetId'),
-    createdAt: getRecordValue(record, 'CreatedAt')
+    userId: fields.UserId,
+    projectId: fields.ProjectId,
+    sceneNumber: fields.SceneNumber || 1,
+    description: fields.Description || '',
+    prompt: fields.Prompt || '',
+    duration: Number(fields.Duration) || 0,
+    status: fields.Status || 'Draft',
+    videoAssetId: fields.VideoAssetId || null,
+    createdAt: fields.CreatedAt || null
   };
 }
 
-async function findUserProject(projectId, userId) {
-  const records = await getTable(PROJECTS_TABLE)
-    .select({
-      maxRecords: 1,
-      filterByFormula:
-        `AND(RECORD_ID()='${String(projectId).replace(/'/g, "\\'")}', {UserId}='${String(userId).replace(/'/g, "\\'")}')`
-    })
-    .firstPage();
+async function findOwnedProject(projectId, userId) {
+  if (!projectId || !userId) {
+    return null;
+  }
 
-  return records[0] || null;
+  const project = await getTable(PROJECTS_TABLE).find(projectId);
+
+  if (
+    String(project.fields.UserId) !== String(userId) ||
+    String(project.fields.Status || 'Active').toLowerCase() !== 'active'
+  ) {
+    return null;
+  }
+
+  return project;
 }
 
-async function findProjectScene(sceneId, projectId, userId) {
-  const records = await getTable(SCENES_TABLE)
-    .select({
-      maxRecords: 1,
-      filterByFormula:
-        `AND(RECORD_ID()='${String(sceneId).replace(/'/g, "\\'")}', {ProjectId}='${String(projectId).replace(/'/g, "\\'")}', {UserId}='${String(userId).replace(/'/g, "\\'")}')`
-    })
-    .firstPage();
+async function findOwnedScene(sceneId, userId) {
+  if (!sceneId || !userId) {
+    return null;
+  }
 
-  return records[0] || null;
+  const scene = await getTable(SCENES_TABLE).find(sceneId);
+
+  if (String(scene.fields.UserId) !== String(userId)) {
+    return null;
+  }
+
+  return scene;
 }
 
-async function createScene(req, res, next) {
+// ============================================
+// CREATE SCENE
+// POST /api/scenes
+// ============================================
+
+async function createScene(req, res) {
   try {
-    const { projectId, description, prompt, duration, sceneNumber } =
-      req.body || {};
+    const userId = getUserId(req);
 
-    if (!projectId || !description) {
-      return res.status(400).json({
-        success: false,
-        message: 'Project ID and scene description are required.'
-      });
+    if (!userId) {
+      return sendError(res, 401, 'Authentication required.');
     }
 
-    const numericDuration = Number(duration || 5);
+    const {
+      projectId,
+      description = '',
+      prompt = '',
+      duration = 5
+    } = req.body || {};
+
+    if (!projectId) {
+      return sendError(res, 400, 'Project ID is required.');
+    }
 
     if (
-      !Number.isFinite(numericDuration) ||
-      numericDuration < 1 ||
-      numericDuration > 8.5
+      typeof description !== 'string' ||
+      description.length > MAX_DESCRIPTION_LENGTH
     ) {
-      return res.status(400).json({
-        success: false,
-        message: 'Scene duration must be between 1 and 8.5 seconds.'
-      });
+      return sendError(
+        res,
+        400,
+        'Description must not exceed 2000 characters.'
+      );
     }
 
-    const project = await findUserProject(projectId, req.user.id);
+    if (
+      typeof prompt !== 'string' ||
+      prompt.length > MAX_PROMPT_LENGTH
+    ) {
+      return sendError(
+        res,
+        400,
+        'Prompt must not exceed 5000 characters.'
+      );
+    }
+
+    const sceneDuration = Number(duration);
+
+    if (
+      !Number.isFinite(sceneDuration) ||
+      sceneDuration <= 0 ||
+      sceneDuration > MAX_SCENE_DURATION
+    ) {
+      return sendError(
+        res,
+        400,
+        `Scene duration must be greater than 0 and no more than ${MAX_SCENE_DURATION} seconds.`
+      );
+    }
+
+    const project = await findOwnedProject(projectId, userId);
 
     if (!project) {
-      return res.status(404).json({
-        success: false,
-        message: 'Project not found.'
-      });
+      return sendError(res, 404, 'Project not found.');
     }
 
-    const existing = await getTable(SCENES_TABLE)
+    const existingScenes = await getTable(SCENES_TABLE)
       .select({
         filterByFormula:
-          `{ProjectId}='${String(projectId).replace(/'/g, "\\'")}'`,
-        sort: [{ field: 'SceneNumber', direction: 'desc' }],
-        maxRecords: 1
-      })
-      .firstPage();
-
-    const nextNumber =
-      Number(sceneNumber) ||
-      (Number(getRecordValue(existing[0] || {}, 'SceneNumber')) + 1) ||
-      1;
-
-    const record = await getTable(SCENES_TABLE).create({
-      UserId: req.user.id,
-      ProjectId: projectId,
-      SceneNumber: nextNumber,
-      Description: String(description).trim(),
-      Prompt: prompt ? String(prompt).trim() : '',
-      Duration: numericDuration,
-      Status: 'Draft',
-      CreatedAt: new Date().toISOString()
-    });
-
-    return res.status(201).json({
-      success: true,
-      message: 'Scene created.',
-      data: serializeScene(record)
-    });
-  } catch (error) {
-    next(error);
-  }
-}
-
-async function getProjectScenes(req, res, next) {
-  try {
-    const { projectId } = req.params;
-
-    const project = await findUserProject(projectId, req.user.id);
-
-    if (!project) {
-      return res.status(404).json({
-        success: false,
-        message: 'Project not found.'
-      });
-    }
-
-    const records = await getTable(SCENES_TABLE)
-      .select({
-        filterByFormula:
-          `AND({ProjectId}='${String(projectId).replace(/'/g, "\\'")}', {UserId}='${String(req.user.id).replace(/'/g, "\\'")}')`,
-        sort: [{ field: 'SceneNumber', direction: 'asc' }]
+          `AND({UserId}='${escapeFormulaString(userId)}',` +
+          `{ProjectId}='${escapeFormulaString(projectId)}')`,
+        fields: ['SceneNumber'],
+        pageSize: 100
       })
       .all();
 
-    return res.json({
+    const highestNumber = existingScenes.reduce(
+      (highest, scene) => Math.max(
+        highest,
+        Number(scene.fields.SceneNumber) || 0
+      ),
+      0
+    );
+
+    const now = new Date().toISOString();
+
+    const records = await getTable(SCENES_TABLE).create([
+      {
+        fields: {
+          Name: `Scene ${highestNumber + 1}`,
+          UserId: String(userId),
+          ProjectId: String(projectId),
+          SceneNumber: highestNumber + 1,
+          Description: description.trim(),
+          Prompt: prompt.trim(),
+          Duration: sceneDuration,
+          Status: 'Draft',
+          CreatedAt: now
+        }
+      }
+    ]);
+
+    return res.status(201).json({
+      success: true,
+      message: 'Scene created successfully.',
+      scene: formatScene(records[0])
+    });
+
+  } catch (error) {
+    console.error('Create scene error:', error);
+
+    return sendError(
+      res,
+      500,
+      'Unable to create scene right now.'
+    );
+  }
+}
+
+// ============================================
+// GET PROJECT SCENES
+// GET /api/scenes/project/:projectId
+// ============================================
+
+async function getProjectScenes(req, res) {
+  try {
+    const userId = getUserId(req);
+    const { projectId } = req.params;
+
+    if (!userId) {
+      return sendError(res, 401, 'Authentication required.');
+    }
+
+    const project = await findOwnedProject(projectId, userId);
+
+    if (!project) {
+      return sendError(res, 404, 'Project not found.');
+    }
+
+    const formula =
+      `AND({UserId}='${escapeFormulaString(userId)}',` +
+      `{ProjectId}='${escapeFormulaString(projectId)}')`;
+
+    const records = await getTable(SCENES_TABLE)
+      .select({
+        filterByFormula: formula,
+        sort: [
+          {
+            field: 'SceneNumber',
+            direction: 'asc'
+          }
+        ],
+        pageSize: 100
+      })
+      .all();
+
+    return res.status(200).json({
       success: true,
       count: records.length,
-      data: records.map(serializeScene)
+      scenes: records.map(formatScene)
     });
+
   } catch (error) {
-    next(error);
+    console.error('Get project scenes error:', error);
+
+    return sendError(
+      res,
+      500,
+      'Unable to retrieve scenes right now.'
+    );
   }
 }
 
-async function updateScene(req, res, next) {
-  try {
-    const { projectId, sceneId } = req.params;
+// ============================================
+// GET ONE SCENE
+// GET /api/scenes/:sceneId
+// ============================================
 
-    const scene = await findProjectScene(
-      sceneId,
-      projectId,
-      req.user.id
+async function getScene(req, res) {
+  try {
+    const userId = getUserId(req);
+
+    if (!userId) {
+      return sendError(res, 401, 'Authentication required.');
+    }
+
+    const scene = await findOwnedScene(
+      req.params.sceneId,
+      userId
     );
 
     if (!scene) {
-      return res.status(404).json({
-        success: false,
-        message: 'Scene not found.'
-      });
+      return sendError(res, 404, 'Scene not found.');
     }
 
-    const allowedFields = {};
+    return res.status(200).json({
+      success: true,
+      scene: formatScene(scene)
+    });
 
-    if (req.body.description !== undefined) {
+  } catch (error) {
+    console.error('Get scene error:', error);
+
+    if (error.statusCode === 404) {
+      return sendError(res, 404, 'Scene not found.');
+    }
+
+    return sendError(
+      res,
+      500,
+      'Unable to retrieve scene right now.'
+    );
+  }
+}
+
+// ============================================
+// UPDATE SCENE
+// PUT /api/scenes/:sceneId
+// ============================================
+
+async function updateScene(req, res) {
+  try {
+    const userId = getUserId(req);
+
+    if (!userId) {
+      return sendError(res, 401, 'Authentication required.');
+    }
+
+    const scene = await findOwnedScene(
+      req.params.sceneId,
+      userId
+    );
+
+    if (!scene) {
+      return sendError(res, 404, 'Scene not found.');
+    }
+
+    const {
+      description,
+      prompt,
+      duration
+    } = req.body || {};
+
+    const updates = {};
+
+    if (description !== undefined) {
       if (
-        typeof req.body.description !== 'string' ||
-        !req.body.description.trim()
+        typeof description !== 'string' ||
+        description.length > MAX_DESCRIPTION_LENGTH
       ) {
-        return res.status(400).json({
-          success: false,
-          message: 'Description must be a non-empty string.'
-        });
+        return sendError(
+          res,
+          400,
+          'Description must not exceed 2000 characters.'
+        );
       }
 
-      allowedFields.Description = req.body.description.trim();
+      updates.Description = description.trim();
     }
 
-    if (req.body.prompt !== undefined) {
-      if (typeof req.body.prompt !== 'string') {
-        return res.status(400).json({
-          success: false,
-          message: 'Prompt must be a string.'
-        });
+    if (prompt !== undefined) {
+      if (
+        typeof prompt !== 'string' ||
+        prompt.length > MAX_PROMPT_LENGTH
+      ) {
+        return sendError(
+          res,
+          400,
+          'Prompt must not exceed 5000 characters.'
+        );
       }
 
-      allowedFields.Prompt = req.body.prompt.trim();
+      updates.Prompt = prompt.trim();
     }
 
-    if (req.body.duration !== undefined) {
-      const duration = Number(req.body.duration);
+    if (duration !== undefined) {
+      const sceneDuration = Number(duration);
 
-      if (!Number.isFinite(duration) || duration < 1 || duration > 8.5) {
-        return res.status(400).json({
-          success: false,
-          message: 'Duration must be between 1 and 8.5 seconds.'
-        });
+      if (
+        !Number.isFinite(sceneDuration) ||
+        sceneDuration <= 0 ||
+        sceneDuration > MAX_SCENE_DURATION
+      ) {
+        return sendError(
+          res,
+          400,
+          `Scene duration must be greater than 0 and no more than ${MAX_SCENE_DURATION} seconds.`
+        );
       }
 
-      allowedFields.Duration = duration;
+      updates.Duration = sceneDuration;
     }
 
-    if (req.body.sceneNumber !== undefined) {
-      const sceneNumber = Number(req.body.sceneNumber);
+    if (Object.keys(updates).length === 0) {
+      return sendError(
+        res,
+        400,
+        'Provide at least one field to update.'
+      );
+    }
 
-      if (!Number.isInteger(sceneNumber) || sceneNumber < 1) {
-        return res.status(400).json({
-          success: false,
-          message: 'Scene number must be a positive integer.'
-        });
+    const records = await getTable(SCENES_TABLE).update([
+      {
+        id: scene.id,
+        fields: updates
       }
+    ]);
 
-      allowedFields.SceneNumber = sceneNumber;
-    }
-
-    if (!Object.keys(allowedFields).length) {
-      return res.status(400).json({
-        success: false,
-        message: 'No valid scene fields were provided.'
-      });
-    }
-
-    const updated = await getTable(SCENES_TABLE).update(
-      scene.id,
-      allowedFields
-    );
-
-    return res.json({
+    return res.status(200).json({
       success: true,
-      message: 'Scene updated.',
-      data: serializeScene(updated)
+      message: 'Scene updated successfully.',
+      scene: formatScene(records[0])
     });
+
   } catch (error) {
-    next(error);
+    console.error('Update scene error:', error);
+
+    return sendError(
+      res,
+      500,
+      'Unable to update scene right now.'
+    );
   }
 }
 
-async function deleteScene(req, res, next) {
-  try {
-    const { projectId, sceneId } = req.params;
+// ============================================
+// DELETE SCENE
+// DELETE /api/scenes/:sceneId
+// ============================================
 
-    const scene = await findProjectScene(
-      sceneId,
-      projectId,
-      req.user.id
+async function deleteScene(req, res) {
+  try {
+    const userId = getUserId(req);
+
+    if (!userId) {
+      return sendError(res, 401, 'Authentication required.');
+    }
+
+    const scene = await findOwnedScene(
+      req.params.sceneId,
+      userId
     );
 
     if (!scene) {
-      return res.status(404).json({
-        success: false,
-        message: 'Scene not found.'
-      });
+      return sendError(res, 404, 'Scene not found.');
     }
 
-    await getTable(SCENES_TABLE).destroy(scene.id);
+    await getTable(SCENES_TABLE).destroy([
+      scene.id
+    ]);
 
-    return res.json({
+    return res.status(200).json({
       success: true,
-      message: 'Scene deleted.'
+      message: 'Scene deleted successfully.'
     });
+
   } catch (error) {
-    next(error);
+    console.error('Delete scene error:', error);
+
+    return sendError(
+      res,
+      500,
+      'Unable to delete scene right now.'
+    );
   }
 }
+
+// ============================================
+// EXPORTS
+// ============================================
 
 module.exports = {
   createScene,
   getProjectScenes,
+  getScene,
   updateScene,
   deleteScene
 };
