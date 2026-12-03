@@ -3,6 +3,7 @@
 
 const jobQueue = require('./jobQueue');
 const { selectGpuProvider } = require('./gpuManager');
+const { withLock } = require('./workerLock');
 
 const huggingfaceLtx = require('../providers/video/huggingfaceLtx');
 const lightningWorker = require('../providers/video/lightningWorker');
@@ -167,11 +168,8 @@ async function submitToProvider(adapter, specification) {
   });
 }
 
-async function processVideoJob(jobId) {
-  if (!jobId) {
-    throw new Error('Video job ID is required.');
-  }
-
+async function processVideoJobLocked(jobId) {
+  // Always reload the job after acquiring the lock.
   const job = await jobQueue.getJob(jobId);
 
   if (!job) {
@@ -188,7 +186,7 @@ async function processVideoJob(jobId) {
     );
   }
 
-  // Prevent accidental duplicate provider submissions.
+  // Another worker may already have submitted this job.
   if (job.providerTaskId) {
     return {
       success: true,
@@ -196,7 +194,8 @@ async function processVideoJob(jobId) {
       provider: job.provider,
       providerTaskId: job.providerTaskId,
       taskId: job.providerTaskId,
-      status: 'Processing'
+      status: 'Processing',
+      progress: Number(job.progress) || 1
     };
   }
 
@@ -210,7 +209,9 @@ async function processVideoJob(jobId) {
     const selection = await selectGpuProvider();
 
     if (!selection || !selection.provider) {
-      throw new Error('No available video provider was selected.');
+      throw new Error(
+        'No available video provider was selected.'
+      );
     }
 
     selectedProvider = getProviderAdapter(
@@ -228,6 +229,7 @@ async function processVideoJob(jobId) {
   const provider = normalized.provider ||
     selectedProvider.name;
 
+  // Save the provider task ID before returning to the worker.
   await jobQueue.updateJob(jobId, {
     provider,
     providerTaskId: normalized.taskId,
@@ -249,6 +251,17 @@ async function processVideoJob(jobId) {
     status: 'Processing',
     progress: normalized.progress
   };
+}
+
+async function processVideoJob(jobId) {
+  if (!jobId) {
+    throw new Error('Video job ID is required.');
+  }
+
+  return withLock(
+    `video-submit-${jobId}`,
+    async () => processVideoJobLocked(jobId)
+  );
 }
 
 module.exports = {
