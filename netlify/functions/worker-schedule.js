@@ -23,6 +23,7 @@ exports.handler = async function () {
   }
 
   const controller = new AbortController();
+
   const timeout = setTimeout(() => {
     controller.abort();
   }, 15000);
@@ -43,7 +44,7 @@ exports.handler = async function () {
       }
     );
 
-    if (response.status !== 202 && !response.ok) {
+    if (!response.ok) {
       const responseText = await response.text();
 
       throw new Error(
