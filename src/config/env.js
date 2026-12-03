@@ -20,6 +20,11 @@ function getBoolean(name, fallback = false) {
 
   if (value === undefined) return fallback;
 
+  return value.trim().toLowerCase() === 'true';
+}
+
+  if (value === undefined) return fallback;
+
   return value.toLowerCase() === 'true';
 }
 
