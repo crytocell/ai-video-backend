@@ -12,7 +12,8 @@ const STORE_NAME = 'flow-ai-media';
 
 const MAX_TOTAL_DURATION = 30;
 const MAX_SCENE_DURATION = 8.5;
-const MAX_SCENES = 30;
+const MAX_SCENES = 10;
+const MAX_AUDIO_TRACKS_PER_SCENE = 20;
 const MAX_INPUT_BYTES = 100 * 1024 * 1024;
 const MAX_OUTPUT_BYTES = 100 * 1024 * 1024;
 
@@ -23,18 +24,11 @@ const ASPECT_RATIOS = {
 };
 
 function getMediaStore() {
-  const siteID = String(
-    process.env.NETLIFY_SITE_ID || ''
-  ).trim();
-
-  const token = String(
-    process.env.NETLIFY_AUTH_TOKEN || ''
-  ).trim();
+  const siteID = String(process.env.NETLIFY_SITE_ID || '').trim();
+  const token = String(process.env.NETLIFY_AUTH_TOKEN || '').trim();
 
   if (!siteID || !token) {
-    throw new Error(
-      'Netlify storage credentials are not configured.'
-    );
+    throw new Error('Netlify storage credentials are not configured.');
   }
 
   return getStore({
@@ -91,9 +85,7 @@ function runCommand(command, args, timeout = 180000) {
 
       if (code !== 0) {
         return reject(
-          new Error(
-            `${command} failed: ${stderr.slice(-3000)}`
-          )
+          new Error(`${command} failed: ${stderr.slice(-3000)}`)
         );
       }
 
@@ -108,15 +100,13 @@ function validateStorageKey(key, userId) {
     !key.trim() ||
     key.length > 1024
   ) {
-    throw new Error('Invalid scene storage key.');
+    throw new Error('Invalid media storage key.');
   }
 
   const normalizedUserId = String(userId);
 
   if (!key.startsWith(`${normalizedUserId}/`)) {
-    throw new Error(
-      'Scene storage key does not belong to this user.'
-    );
+    throw new Error('Media storage key does not belong to this user.');
   }
 
   if (
@@ -124,7 +114,7 @@ function validateStorageKey(key, userId) {
     key.startsWith('/') ||
     key.includes('\\')
   ) {
-    throw new Error('Unsafe scene storage key.');
+    throw new Error('Unsafe media storage key.');
   }
 
   return key;
@@ -135,6 +125,59 @@ function getSceneStorageKey(scene, userId) {
     scene.videoStorageKey || scene.storageKey,
     userId
   );
+}
+
+function getSceneAudioTracks(scene, userId) {
+  const tracks = scene.audioTracks === undefined
+    ? []
+    : scene.audioTracks;
+
+  if (
+    !Array.isArray(tracks) ||
+    tracks.length > MAX_AUDIO_TRACKS_PER_SCENE
+  ) {
+    throw new Error('Invalid scene audio tracks.');
+  }
+
+  return tracks.map((track) => {
+    if (!track || typeof track !== 'object') {
+      throw new Error('Invalid audio track.');
+    }
+
+    const storageKey = validateStorageKey(
+      track.storageKey || track.audioStorageKey || track.key,
+      userId
+    );
+
+    const startTime = track.startTime === undefined
+      ? 0
+      : Number(track.startTime);
+
+    const duration = Number(track.duration);
+
+    const volume = track.volume === undefined
+      ? 1
+      : Number(track.volume);
+
+    if (
+      !Number.isFinite(startTime) ||
+      startTime < 0 ||
+      !Number.isFinite(duration) ||
+      duration <= 0 ||
+      !Number.isFinite(volume) ||
+      volume < 0 ||
+      volume > 3
+    ) {
+      throw new Error('Invalid audio track timing or volume.');
+    }
+
+    return {
+      storageKey,
+      startTime,
+      duration,
+      volume
+    };
+  });
 }
 
 function getAspectRatio(value) {
@@ -152,7 +195,10 @@ function validatePayload(payload) {
     throw new Error('Render payload is required.');
   }
 
-  if (!payload.userId) {
+  if (
+    typeof payload.userId !== 'string' ||
+    !payload.userId.trim()
+  ) {
     throw new Error('Render user ID is required.');
   }
 
@@ -167,6 +213,10 @@ function validatePayload(payload) {
   let totalDuration = 0;
 
   for (const scene of payload.scenes) {
+    if (!scene || typeof scene !== 'object') {
+      throw new Error('Invalid render scene.');
+    }
+
     const duration = Number(scene.duration);
 
     if (
@@ -180,6 +230,19 @@ function validatePayload(payload) {
     }
 
     getSceneStorageKey(scene, payload.userId);
+
+    const audioTracks = getSceneAudioTracks(
+      scene,
+      payload.userId
+    );
+
+    for (const track of audioTracks) {
+      if (track.startTime + track.duration > duration + 0.05) {
+        throw new Error(
+          'An audio track extends beyond its scene duration.'
+        );
+      }
+    }
 
     totalDuration += duration;
   }
@@ -209,15 +272,18 @@ function validatePayload(payload) {
   return totalDuration;
 }
 
-async function downloadScene(store, storageKey, directory, index) {
+async function downloadMedia(
+  store,
+  storageKey,
+  directory,
+  fileName
+) {
   const data = await store.get(storageKey, {
     type: 'arrayBuffer'
   });
 
   if (!data) {
-    throw new Error(
-      `Scene ${index + 1} video was not found in storage.`
-    );
+    throw new Error(`Media file was not found: ${storageKey}`);
   }
 
   const buffer = Buffer.from(data);
@@ -226,19 +292,28 @@ async function downloadScene(store, storageKey, directory, index) {
     buffer.length === 0 ||
     buffer.length > MAX_INPUT_BYTES
   ) {
-    throw new Error(
-      `Scene ${index + 1} has an invalid file size.`
-    );
+    throw new Error('Media file has an invalid file size.');
   }
 
-  const filePath = path.join(
-    directory,
-    `scene-${index + 1}-source.mp4`
-  );
+  const filePath = path.join(directory, fileName);
 
   await fs.writeFile(filePath, buffer);
 
   return filePath;
+}
+
+async function downloadScene(
+  store,
+  storageKey,
+  directory,
+  index
+) {
+  return downloadMedia(
+    store,
+    storageKey,
+    directory,
+    `scene-${index + 1}-source.mp4`
+  );
 }
 
 async function hasAudioStream(filePath) {
@@ -260,7 +335,8 @@ async function normalizeScene(
   inputPath,
   outputPath,
   duration,
-  dimensions
+  dimensions,
+  audioTrackPaths = []
 ) {
   const width = dimensions.width;
   const height = dimensions.height;
@@ -277,7 +353,11 @@ async function normalizeScene(
     '-i', inputPath
   ];
 
+  let baseAudioIndex = 0;
+
   if (!audioExists) {
+    baseAudioIndex = 1;
+
     args.push(
       '-f', 'lavfi',
       '-t', String(duration),
@@ -285,12 +365,68 @@ async function normalizeScene(
     );
   }
 
+  for (const track of audioTrackPaths) {
+    args.push('-i', track.filePath);
+  }
+
+  const baseLabel = 'baseaudio';
+
+  const filters = [];
+
+  filters.push(
+    `[${baseAudioIndex}:a:0]` +
+    `aresample=48000,` +
+    `apad,atrim=duration=${duration},` +
+    `asetpts=PTS-STARTPTS` +
+    `[${baseLabel}]`
+  );
+
+  const mixLabels = [baseLabel];
+
+  for (let index = 0; index < audioTrackPaths.length; index += 1) {
+    const track = audioTrackPaths[index];
+    const inputIndex = audioExists
+      ? index + 1
+      : index + 2;
+
+    const label = `dialogue${index}`;
+
+    const delayMilliseconds = Math.round(
+      track.startTime * 1000
+    );
+
+    filters.push(
+      `[${inputIndex}:a:0]` +
+      `aresample=48000,` +
+      `atrim=duration=${track.duration},` +
+      `asetpts=PTS-STARTPTS,` +
+      `volume=${track.volume},` +
+      `adelay=${delayMilliseconds}:all=1,` +
+      `apad,atrim=duration=${duration}` +
+      `[${label}]`
+    );
+
+    mixLabels.push(label);
+  }
+
+  const mixInputs = mixLabels
+    .map((label) => `[${label}]`)
+    .join('');
+
+  filters.push(
+    `${mixInputs}` +
+    `amix=inputs=${mixLabels.length}:duration=first:` +
+    `dropout_transition=0:normalize=0,` +
+    `atrim=duration=${duration}` +
+    `[aout]`
+  );
+
   args.push(
-    '-t', String(duration),
+    '-filter_complex', filters.join(';'),
     '-map', '0:v:0',
-    '-map', audioExists ? '0:a:0' : '1:a:0',
+    '-map', '[aout]',
     '-vf', videoFilter,
-    '-af', 'apad,atrim=duration=' + duration,
+    '-t', String(duration),
     '-c:v', 'libx264',
     '-preset', 'veryfast',
     '-crf', '23',
@@ -361,7 +497,6 @@ async function uploadFinalVideo(
   }
 
   const buffer = await fs.readFile(outputPath);
-
   const store = getMediaStore();
 
   const safeUserId = String(userId).replace(
@@ -393,7 +528,7 @@ async function uploadFinalVideo(
 async function renderVideo(payload, options = {}) {
   const totalDuration = validatePayload(payload);
 
-  const taskId = crypto.randomUUID();
+  const taskId = options.taskId || crypto.randomUUID();
 
   const directory = await fs.mkdtemp(
     path.join(os.tmpdir(), 'flow-render-')
@@ -404,7 +539,6 @@ async function renderVideo(payload, options = {}) {
   );
 
   const store = getMediaStore();
-
   const normalizedPaths = [];
 
   const reportProgress = async (value) => {
@@ -416,7 +550,11 @@ async function renderVideo(payload, options = {}) {
   try {
     await reportProgress(3);
 
-    for (let index = 0; index < payload.scenes.length; index += 1) {
+    for (
+      let index = 0;
+      index < payload.scenes.length;
+      index += 1
+    ) {
       const scene = payload.scenes[index];
 
       const sourcePath = await downloadScene(
@@ -425,6 +563,33 @@ async function renderVideo(payload, options = {}) {
         directory,
         index
       );
+
+      const audioTracks = getSceneAudioTracks(
+        scene,
+        payload.userId
+      );
+
+      const audioTrackPaths = [];
+
+      for (
+        let audioIndex = 0;
+        audioIndex < audioTracks.length;
+        audioIndex += 1
+      ) {
+        const track = audioTracks[audioIndex];
+
+        const filePath = await downloadMedia(
+          store,
+          track.storageKey,
+          directory,
+          `scene-${index + 1}-audio-${audioIndex + 1}`
+        );
+
+        audioTrackPaths.push({
+          ...track,
+          filePath
+        });
+      }
 
       const normalizedPath = path.join(
         directory,
@@ -435,7 +600,8 @@ async function renderVideo(payload, options = {}) {
         sourcePath,
         normalizedPath,
         Number(scene.duration),
-        dimensions
+        dimensions,
+        audioTrackPaths
       );
 
       normalizedPaths.push(normalizedPath);
