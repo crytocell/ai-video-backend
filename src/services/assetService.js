@@ -30,7 +30,6 @@ function parseNumber(value) {
   }
 
   const number = Number(value);
-
   return Number.isFinite(number) ? number : null;
 }
 
@@ -131,22 +130,20 @@ async function getAssetById(assetId) {
   }
 
   const record = await getAssetsTable().find(assetId);
-
   return formatAsset(record);
 }
 
-async function getAssetsByJobId(jobId) {
+async function getAssetsByJobId(jobId, userId) {
   if (!jobId) {
-  throw new Error('Job ID is required for asset lookup.');
-}
+    throw new Error('Job ID is required for asset lookup.');
+  }
 
-if (!userId) {
-  throw new Error('User ID is required for asset lookup.');
-}
+  if (!userId) {
+    throw new Error('User ID is required for asset lookup.');
+  }
 
   const records = await getAssetsTable().select({
-    filterByFormula:
-      `{JobId}='${escapeFormula(jobId)}'`,
+    filterByFormula: `AND({JobId}='${escapeFormula(jobId)}',{UserId}='${escapeFormula(userId)}')`,
     sort: [
       {
         field: 'CreatedAt',
@@ -173,21 +170,15 @@ async function findGeneratedAsset({
   ];
 
   if (type) {
-    conditions.push(
-      `{Type}='${escapeFormula(type)}'`
-    );
+    conditions.push(`{Type}='${escapeFormula(type)}'`);
   }
 
   if (name) {
-    conditions.push(
-      `{Name}='${escapeFormula(name)}'`
-    );
+    conditions.push(`{Name}='${escapeFormula(name)}'`);
   }
 
   if (userId) {
-    conditions.push(
-      `{UserId}='${escapeFormula(userId)}'`
-    );
+    conditions.push(`{UserId}='${escapeFormula(userId)}'`);
   }
 
   const formula = conditions.length === 1
@@ -228,10 +219,7 @@ async function createGeneratedAsset(input) {
     }
   }
 
-  const record = await table.create(
-    buildAssetFields(input)
-  );
-
+  const record = await table.create(buildAssetFields(input));
   return formatAsset(record);
 }
 
