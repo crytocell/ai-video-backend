@@ -2,16 +2,23 @@
 'use strict';
 
 const express = require('express');
-const { protect } = require('../middleware/auth');
-
-const {
-  getAssetFile
-} = require('../controllers/mediaRetrievalController');
 
 const router = express.Router();
 
+const {
+  getAssetMedia,
+  getMediaFile
+} = require('../controllers/mediaRetrievalController');
+
+const { protect } = require('../middleware/auth');
+
+// All media retrieval routes require authentication.
 router.use(protect);
 
-router.get('/assets/:assetId/file', getAssetFile);
+// Retrieve a generated asset using its Airtable asset ID.
+router.get('/assets/:assetId', getAssetMedia);
+
+// Retrieve a registered media file using its storage key.
+router.get('/file', getMediaFile);
 
 module.exports = router;
