@@ -58,9 +58,42 @@ function formatAsset(record) {
   };
 }
 
+function validateAsset(input) {
+  if (!input || typeof input !== 'object') {
+    throw new Error('Asset information is required.');
+  }
+
+  if (!input.name || !String(input.name).trim()) {
+    throw new Error('Asset name is required.');
+  }
+
+  if (!input.userId || !String(input.userId).trim()) {
+    throw new Error('User ID is required.');
+  }
+
+  if (!ALLOWED_ASSET_TYPES.includes(input.type)) {
+    throw new Error('Unsupported asset type.');
+  }
+
+  for (const field of ['fileSize', 'duration']) {
+    if (
+      input[field] !== undefined &&
+      input[field] !== null &&
+      (
+        !Number.isFinite(Number(input[field])) ||
+        Number(input[field]) < 0
+      )
+    ) {
+      throw new Error(`Invalid asset ${field}.`);
+    }
+  }
+
+  return true;
+}
+
 function buildAssetFields(input) {
   const fields = {
-    Name: input.name,
+    Name: String(input.name).trim(),
     UserId: String(input.userId),
     Type: input.type,
     CreatedAt: new Date().toISOString()
@@ -80,48 +113,16 @@ function buildAssetFields(input) {
   };
 
   for (const [field, value] of Object.entries(optionalFields)) {
-    if (value !== undefined && value !== null && value !== '') {
+    if (
+      value !== undefined &&
+      value !== null &&
+      value !== ''
+    ) {
       fields[field] = value;
     }
   }
 
   return fields;
-}
-
-function validateAsset(input) {
-  if (!input || typeof input !== 'object') {
-    throw new Error('Asset information is required.');
-  }
-
-  if (!input.name || !String(input.name).trim()) {
-    throw new Error('Asset name is required.');
-  }
-
-  if (!input.userId) {
-    throw new Error('User ID is required.');
-  }
-
-  if (!ALLOWED_ASSET_TYPES.includes(input.type)) {
-    throw new Error('Unsupported asset type.');
-  }
-
-  if (
-    input.fileSize !== undefined &&
-    input.fileSize !== null &&
-    (!Number.isFinite(Number(input.fileSize)) ||
-      Number(input.fileSize) < 0)
-  ) {
-    throw new Error('Invalid asset file size.');
-  }
-
-  if (
-    input.duration !== undefined &&
-    input.duration !== null &&
-    (!Number.isFinite(Number(input.duration)) ||
-      Number(input.duration) < 0)
-  ) {
-    throw new Error('Invalid asset duration.');
-  }
 }
 
 async function getAssetById(assetId) {
@@ -156,7 +157,8 @@ async function getAssetsByJobId(jobId) {
 async function findGeneratedAsset({
   jobId,
   type,
-  name
+  name,
+  userId
 } = {}) {
   if (!jobId) {
     throw new Error('Job ID is required for asset lookup.');
@@ -178,12 +180,24 @@ async function findGeneratedAsset({
     );
   }
 
+  if (userId) {
+    conditions.push(
+      `{UserId}='${escapeFormula(userId)}'`
+    );
+  }
+
   const formula = conditions.length === 1
     ? conditions[0]
     : `AND(${conditions.join(',')})`;
 
   const records = await getAssetsTable().select({
     filterByFormula: formula,
+    sort: [
+      {
+        field: 'CreatedAt',
+        direction: 'asc'
+      }
+    ],
     maxRecords: 1
   }).firstPage();
 
@@ -197,13 +211,12 @@ async function createGeneratedAsset(input) {
 
   const table = getAssetsTable();
 
-  // Reuse an existing asset when a retry attempts to
-  // register the same named asset for the same job.
   if (input.jobId) {
     const existing = await findGeneratedAsset({
       jobId: input.jobId,
       type: input.type,
-      name: input.name
+      name: String(input.name).trim(),
+      userId: input.userId
     });
 
     if (existing) {
@@ -225,7 +238,6 @@ async function createAssets(inputs = []) {
 
   const results = [];
 
-  // Keep batches small to avoid overwhelming Airtable.
   for (let index = 0; index < inputs.length; index += 10) {
     const batch = inputs.slice(index, index + 10);
 
