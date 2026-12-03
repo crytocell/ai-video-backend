@@ -1,38 +1,91 @@
 
 'use strict';
 
-const { generateScreenplay } = require('../services/aiOrchestrator');
-const { createStoryboard } = require('../services/storyboardEngine');
-const textWorker = require('../providers/text/textWorker');
+const {
+  createVideoPlan,
+  getVideoPlan
+} = require('../services/aiOrchestrator');
 
-async function generateScript(req, res, next) {
+// ============================================
+// CREATE SCREENPLAY AND STORYBOARD
+// ============================================
+
+async function createScript(req, res, next) {
   try {
-    const input = req.body || {};
+    const {
+      projectId,
+      idea,
+      genre,
+      targetDuration,
+      sceneCount,
+      characters,
+      additionalInstructions
+    } = req.body;
 
-    const screenplay = await generateScreenplay(
-      input,
-      textWorker
-    );
+    if (!projectId || !idea) {
+      return res.status(400).json({
+        success: false,
+        message: 'Project ID and story idea are required.'
+      });
+    }
 
-    const storyboard = createStoryboard(screenplay, {
-      style: input.style,
-      aspectRatio: input.aspectRatio,
-      duration: input.duration
+    const result = await createVideoPlan({
+      userId: req.user.id,
+      projectId,
+      idea,
+      genre,
+      targetDuration,
+      sceneCount,
+      characters,
+      additionalInstructions
     });
 
-    return res.status(200).json({
+    return res.status(201).json({
       success: true,
-      message: 'Screenplay generated successfully.',
-      data: {
-        screenplay,
-        storyboard
-      }
+      message: 'Screenplay and storyboard created successfully.',
+      data: result
     });
+
   } catch (error) {
     next(error);
   }
 }
 
+// ============================================
+// GET PROJECT STORYBOARD
+// ============================================
+
+async function getScript(req, res, next) {
+  try {
+    const { projectId } = req.params;
+
+    if (!projectId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Project ID is required.'
+      });
+    }
+
+    const result = await getVideoPlan({
+      userId: req.user.id,
+      projectId
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: result
+    });
+
+  } catch (error) {
+    next(error);
+  }
+}
+
+// ============================================
+// EXPORTS
+// ============================================
+
 module.exports = {
-  generateScript
+  createScript,
+  getScript
 };
