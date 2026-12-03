@@ -12,6 +12,10 @@ const {
 } = require('./voiceJobProcessor');
 
 const {
+  processScriptJob
+} = require('./scriptJobProcessor');
+
+const {
   createRenderJob
 } = require('../services/videoRendering');
 
@@ -80,7 +84,9 @@ async function processVoiceQueueJob(job) {
     !Array.isArray(result.audioAssets) ||
     result.audioAssets.length === 0
   ) {
-    throw new Error('Voice generation did not produce any audio assets.');
+    throw new Error(
+      'Voice generation did not produce any audio assets.'
+    );
   }
 
   const firstAsset = result.audioAssets[0];
@@ -117,6 +123,45 @@ async function processVoiceQueueJob(job) {
 }
 
 // ============================================
+// SCRIPT JOB
+// ============================================
+
+async function processScriptQueueJob(job) {
+  if (!job || !job.id) {
+    throw new Error('A valid script job is required.');
+  }
+
+  const result = await processScriptJob({
+    jobId: job.id,
+    inputPayload: job.inputPayload || {},
+    prompt: job.prompt
+  });
+
+  if (!result || !result.script) {
+    throw new Error(
+      'Script generation did not return a screenplay.'
+    );
+  }
+
+  await jobQueue.updateJob(job.id, {
+    status: 'Completed',
+    progress: 100,
+    outputPayload: {
+      success: true,
+      script: result.script
+    },
+    completedAt: new Date().toISOString()
+  });
+
+  return {
+    success: true,
+    jobId: job.id,
+    status: 'Completed',
+    script: result.script
+  };
+}
+
+// ============================================
 // RENDER JOB
 // ============================================
 
@@ -134,11 +179,10 @@ async function processRenderQueueJob(job) {
     jobId: job.id
   });
 
-  if (
-    !result ||
-    !result.taskId
-  ) {
-    throw new Error('Render worker did not return a task ID.');
+  if (!result || !result.taskId) {
+    throw new Error(
+      'Render worker did not return a task ID.'
+    );
   }
 
   await jobQueue.updateJob(job.id, {
@@ -171,7 +215,9 @@ async function dispatchJob(job) {
     throw new Error('A valid queued job is required.');
   }
 
-  const jobType = String(job.jobType || '').toLowerCase();
+  const jobType = String(
+    job.jobType || ''
+  ).toLowerCase();
 
   switch (jobType) {
     case 'video':
@@ -180,17 +226,15 @@ async function dispatchJob(job) {
     case 'voice':
       return processVoiceQueueJob(job);
 
+    case 'script':
+      return processScriptQueueJob(job);
+
     case 'render':
       return processRenderQueueJob(job);
 
     case 'lipsync':
       throw new Error(
         'Lip-sync queue processing is not connected yet.'
-      );
-
-    case 'script':
-      throw new Error(
-        'Script queue processing is not connected yet.'
       );
 
     default:
@@ -207,7 +251,10 @@ async function dispatchJob(job) {
 async function processNextJob() {
   const queuedJobs = await jobQueue.getQueuedJobs(1);
 
-  if (!Array.isArray(queuedJobs) || queuedJobs.length === 0) {
+  if (
+    !Array.isArray(queuedJobs) ||
+    queuedJobs.length === 0
+  ) {
     return {
       success: true,
       processed: false,
@@ -225,8 +272,6 @@ async function processNextJob() {
     };
   }
 
-  let job;
-
   try {
     if (
       Number(queuedJob.workerAttempts || 0) >=
@@ -238,7 +283,9 @@ async function processNextJob() {
       );
     }
 
-    job = await jobQueue.incrementAttempt(queuedJob.id);
+    const job = await jobQueue.incrementAttempt(
+      queuedJob.id
+    );
 
     if (!job) {
       throw new Error('Unable to claim queued job.');
@@ -275,6 +322,7 @@ module.exports = {
   dispatchJob,
   processVideoQueueJob,
   processVoiceQueueJob,
+  processScriptQueueJob,
   processRenderQueueJob,
   markJobFailed
 };
