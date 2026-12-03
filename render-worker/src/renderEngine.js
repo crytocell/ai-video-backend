@@ -65,11 +65,11 @@ function getMediaStore() {
   });
 }
 
+// Preserve the original user ID so the main API
+// can verify ownership using the same storage key.
 function sanitizeUserId(userId) {
-  return String(userId).replace(
-    /[^a-zA-Z0-9_-]/g,
-    '_'
-  );
+  validateUserId(userId);
+  return userId;
 }
 
 function validateStorageKey(key, userId, label) {
@@ -204,7 +204,6 @@ function runCommand(
       if (settled) return;
 
       settled = true;
-
       child.kill('SIGKILL');
 
       reject(
@@ -308,7 +307,11 @@ function validateUserId(userId) {
   if (
     typeof userId !== 'string' ||
     !userId.trim() ||
-    userId.length > 200
+    userId.length > 200 ||
+    userId !== userId.trim() ||
+    userId.includes('/') ||
+    userId.includes('\\') ||
+    userId.includes('\0')
   ) {
     throw new Error(
       'A valid user ID is required.'
