@@ -446,10 +446,11 @@ async function saveCompletedVideo(job, result = {}) {
 
   // Avoid duplicate assets when a completion attempt is retried.
   let asset = await assetService.findGeneratedAsset({
-    jobId: job.id,
-    type: 'video',
-    name: assetName
-  });
+  jobId: job.id,
+  type: 'video',
+  name: assetName,
+  userId: job.userId
+});
 
   if (!asset) {
     asset = await assetService.createGeneratedAsset({
