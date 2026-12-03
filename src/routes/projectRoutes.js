@@ -1,5 +1,9 @@
 
-const router = require('express').Router();
+'use strict';
+
+const express = require('express');
+
+const router = express.Router();
 
 const {
   createProject,
@@ -11,13 +15,22 @@ const {
 
 const { protect } = require('../middleware/auth');
 
-// Every project route requires authentication.
+// All project routes require authentication.
 router.use(protect);
 
+// Create a project.
 router.post('/', createProject);
+
+// Get all projects belonging to the logged-in user.
 router.get('/', getProjects);
+
+// Get one project.
 router.get('/:projectId', getProject);
+
+// Update a project.
 router.put('/:projectId', updateProject);
+
+// Archive a project.
 router.delete('/:projectId', deleteProject);
 
 module.exports = router;
