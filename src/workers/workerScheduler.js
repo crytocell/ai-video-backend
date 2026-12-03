@@ -24,6 +24,10 @@ const {
 const DEFAULT_MONITOR_LIMIT = 5;
 const MAX_MONITOR_LIMIT = 20;
 
+// ============================================
+// LIMIT NORMALIZATION
+// ============================================
+
 function normalizeLimit(value) {
   const parsed = Number(value);
 
@@ -37,6 +41,10 @@ function normalizeLimit(value) {
   );
 }
 
+// ============================================
+// JOB FORMATTING
+// ============================================
+
 function parseJob(record) {
   if (!record) {
     return null;
@@ -45,11 +53,20 @@ function parseJob(record) {
   return jobQueue.formatJob(record);
 }
 
-async function getActiveJobs(jobType, limit = DEFAULT_MONITOR_LIMIT) {
+// ============================================
+// GET ACTIVE JOBS
+// ============================================
+
+async function getActiveJobs(
+  jobType,
+  limit = DEFAULT_MONITOR_LIMIT
+) {
   const allowedTypes = ['video', 'render'];
 
   if (!allowedTypes.includes(jobType)) {
-    throw new Error(`Unsupported monitored job type: ${jobType}`);
+    throw new Error(
+      `Unsupported monitored job type: ${jobType}`
+    );
   }
 
   const table = getTable(TABLES.GENERATION_JOBS);
@@ -69,7 +86,15 @@ async function getActiveJobs(jobType, limit = DEFAULT_MONITOR_LIMIT) {
   return records.map(parseJob).filter(Boolean);
 }
 
-async function monitorJobs(jobs, monitorFunction, jobType) {
+// ============================================
+// MONITOR JOBS
+// ============================================
+
+async function monitorJobs(
+  jobs,
+  monitorFunction,
+  jobType
+) {
   const results = [];
   const errors = [];
 
@@ -116,7 +141,13 @@ async function monitorJobs(jobs, monitorFunction, jobType) {
   };
 }
 
-async function monitorActiveVideos(limit = DEFAULT_MONITOR_LIMIT) {
+// ============================================
+// VIDEO MONITORING
+// ============================================
+
+async function monitorActiveVideos(
+  limit = DEFAULT_MONITOR_LIMIT
+) {
   const jobs = await getActiveJobs('video', limit);
 
   return monitorJobs(
@@ -126,7 +157,13 @@ async function monitorActiveVideos(limit = DEFAULT_MONITOR_LIMIT) {
   );
 }
 
-async function monitorActiveRenders(limit = DEFAULT_MONITOR_LIMIT) {
+// ============================================
+// RENDER MONITORING
+// ============================================
+
+async function monitorActiveRenders(
+  limit = DEFAULT_MONITOR_LIMIT
+) {
   const jobs = await getActiveJobs('render', limit);
 
   return monitorJobs(
@@ -136,8 +173,14 @@ async function monitorActiveRenders(limit = DEFAULT_MONITOR_LIMIT) {
   );
 }
 
+// ============================================
+// WORKER CYCLE
+// ============================================
+
 async function runWorkerCycle(options = {}) {
-  const monitorLimit = normalizeLimit(options.monitorLimit);
+  const monitorLimit = normalizeLimit(
+    options.monitorLimit
+  );
 
   return withLock(
     'global-worker-scheduler',
@@ -146,70 +189,115 @@ async function runWorkerCycle(options = {}) {
         success: true,
         startedAt: new Date().toISOString(),
         finishedAt: null,
+
         queuedJob: null,
+
         videos: {
           checked: 0,
           results: [],
           errors: []
         },
+
         renders: {
           checked: 0,
           results: [],
           errors: []
         },
+
         errors: []
       };
 
       if (isLockLost()) {
-        throw new Error('Worker scheduler lock was lost.');
+        throw new Error(
+          'Worker scheduler lock was lost.'
+        );
       }
 
+      // Process one queued job.
       try {
         cycle.queuedJob = await processNextJob();
       } catch (error) {
         cycle.errors.push({
           stage: 'queue',
-          error: error?.message || 'Queued job processing failed.'
+          error:
+            error?.message ||
+            'Queued job processing failed.'
         });
       }
 
       if (isLockLost()) {
-        throw new Error('Worker scheduler lock was lost.');
+        throw new Error(
+          'Worker scheduler lock was lost.'
+        );
       }
 
+      // Monitor active video-generation jobs.
       try {
-        cycle.videos = await monitorActiveVideos(monitorLimit);
+        cycle.videos = await monitorActiveVideos(
+          monitorLimit
+        );
       } catch (error) {
         cycle.errors.push({
           stage: 'video-monitor',
-          error: error?.message || 'Video monitoring failed.'
+          error:
+            error?.message ||
+            'Video monitoring failed.'
         });
       }
 
       if (isLockLost()) {
-        throw new Error('Worker scheduler lock was lost.');
+        throw new Error(
+          'Worker scheduler lock was lost.'
+        );
       }
 
+      // Monitor active FFmpeg render jobs.
       try {
-        cycle.renders = await monitorActiveRenders(monitorLimit);
+        cycle.renders = await monitorActiveRenders(
+          monitorLimit
+        );
       } catch (error) {
         cycle.errors.push({
           stage: 'render-monitor',
-          error: error?.message || 'Render monitoring failed.'
+          error:
+            error?.message ||
+            'Render monitoring failed.'
         });
       }
 
       cycle.finishedAt = new Date().toISOString();
 
+      // A cycle is successful only if every stage
+      // completed without reporting a failure.
+      const queueSucceeded =
+        cycle.queuedJob?.failed !== true;
+
+      const videosSucceeded =
+        cycle.videos.errors.length === 0 &&
+        cycle.videos.results.every(
+          item => item.success !== false
+        );
+
+      const rendersSucceeded =
+        cycle.renders.errors.length === 0 &&
+        cycle.renders.results.every(
+          item => item.success !== false
+        );
+
       cycle.success =
         cycle.errors.length === 0 &&
-        cycle.videos.errors.length === 0 &&
-        cycle.renders.errors.length === 0;
+        queueSucceeded &&
+        videosSucceeded &&
+        rendersSucceeded;
 
       return cycle;
     }
   );
 }
+
+// ============================================
+// EXPORTS
+// ============================================
 
 module.exports = {
   DEFAULT_MONITOR_LIMIT,
