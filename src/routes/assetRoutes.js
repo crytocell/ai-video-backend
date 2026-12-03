@@ -2,7 +2,8 @@
 'use strict';
 
 const express = require('express');
-const { protect } = require('../middleware/auth');
+
+const router = express.Router();
 
 const {
   getProjectAssets,
@@ -10,12 +11,21 @@ const {
   getProjectAssetsByType
 } = require('../controllers/assetController');
 
-const router = express.Router();
+const { protect } = require('../middleware/auth');
 
+// All asset routes require authentication.
 router.use(protect);
 
+// Get all assets belonging to a project.
 router.get('/project/:projectId', getProjectAssets);
-router.get('/project/:projectId/type/:type', getProjectAssetsByType);
+
+// Get project assets filtered by type.
+router.get(
+  '/project/:projectId/type/:type',
+  getProjectAssetsByType
+);
+
+// Get one asset.
 router.get('/:assetId', getAsset);
 
 module.exports = router;
