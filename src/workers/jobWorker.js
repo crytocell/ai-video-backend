@@ -25,6 +25,12 @@ const {
 
 const MAX_WORKER_ATTEMPTS = 3;
 
+const TERMINAL_STATUSES = [
+  'Completed',
+  'Failed',
+  'Cancelled'
+];
+
 // ============================================
 // JOB FAILURE HANDLING
 // ============================================
@@ -37,11 +43,41 @@ async function handleJobFailure(job, error) {
   try {
     const latestJob = await jobQueue.getJob(job.id);
 
+    if (!latestJob) {
+      console.error(
+        `Cannot handle failure for missing job ${job.id}.`
+      );
+
+      return;
+    }
+
+    // Never overwrite a job that has already finished.
+    if (TERMINAL_STATUSES.includes(latestJob.status)) {
+      return;
+    }
+
     // Provider jobs may still be running remotely.
     // Keep them Processing so their monitor can finish them.
-    if (latestJob && latestJob.providerTaskId) {
+    if (latestJob.providerTaskId) {
       await jobQueue.updateJob(job.id, {
         status: 'Processing',
+        error: message
+      });
+
+      return;
+    }
+
+    // Render submissions use the original Flow job ID
+    // as their idempotency key.
+    //
+    // If submission succeeded but saving the provider
+    // task ID failed, retrying the same job is safe:
+    // the render worker should return the existing task.
+    if (
+      String(latestJob.jobType || '').toLowerCase().trim() === 'render'
+    ) {
+      await jobQueue.updateJob(job.id, {
+        status: 'Queued',
         error: message
       });
 
@@ -87,7 +123,9 @@ async function processVoiceQueueJob(job) {
     !Array.isArray(result.audioAssets) ||
     result.audioAssets.length === 0
   ) {
-    throw new Error('Voice processing returned no audio assets.');
+    throw new Error(
+      'Voice processing returned no audio assets.'
+    );
   }
 
   const firstAsset = result.audioAssets[0];
@@ -117,7 +155,9 @@ async function processScriptQueueJob(job) {
   });
 
   if (!result || !result.script) {
-    throw new Error('Script processing returned no script.');
+    throw new Error(
+      'Script processing returned no script.'
+    );
   }
 
   await jobQueue.updateJob(job.id, {
@@ -150,7 +190,9 @@ async function processLipSyncQueueJob(job) {
     !result.success ||
     !result.storageKey
   ) {
-    throw new Error('Lip-sync processing did not return a saved video.');
+    throw new Error(
+      'Lip-sync processing did not return a saved video.'
+    );
   }
 
   await jobQueue.updateJob(job.id, {
@@ -181,7 +223,9 @@ async function processRenderQueueJob(job) {
   });
 
   if (!result || !result.taskId) {
-    throw new Error('Render provider did not return a task ID.');
+    throw new Error(
+      'Render provider did not return a task ID.'
+    );
   }
 
   await jobQueue.updateJob(job.id, {
@@ -190,6 +234,7 @@ async function processRenderQueueJob(job) {
     providerTaskId: result.taskId,
     progress: 5,
     workerHeartbeatAt: new Date().toISOString(),
+    error: null,
     outputPayload: {
       ...(job.outputPayload || {}),
       renderTaskId: result.taskId
