@@ -6,7 +6,7 @@ const { getTable } = require('../config/database');
 const PROJECTS_TABLE = 'PROJECTS';
 const SCENES_TABLE = 'SCENES';
 
-const MAX_SCENES = 20;
+const MAX_SCENES = 10;
 const MAX_SCENE_DURATION = 8.5;
 const MAX_VIDEO_DURATION = 30;
 const MAX_DESCRIPTION_LENGTH = 2000;
