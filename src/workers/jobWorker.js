@@ -33,15 +33,27 @@ function parsePayload(value) {
   }
 }
 
+function getTaskId(result) {
+  return (
+    result?.providerTaskId ||
+    result?.taskId ||
+    result?.task_id ||
+    result?.id ||
+    null
+  );
+}
+
 function isPending(result) {
   if (!result) return false;
 
-  const status = String(result.status || '').toLowerCase();
+  const status = String(
+    result.status || ''
+  ).toLowerCase();
 
   return (
     result.pending === true ||
     result.asynchronous === true ||
-    Boolean(result.providerTaskId || result.taskId) ||
+    Boolean(getTaskId(result)) ||
     [
       'queued',
       'processing',
@@ -49,15 +61,6 @@ function isPending(result) {
       'running',
       'submitted'
     ].includes(status)
-  );
-}
-
-function getTaskId(result) {
-  return (
-    result?.providerTaskId ||
-    result?.taskId ||
-    result?.task_id ||
-    null
   );
 }
 
@@ -85,12 +88,16 @@ async function processLipSync(job, payload) {
     key: audioStorageKey
   });
 
-  if (!video || !video.buffer) {
-    throw new Error('Source video could not be retrieved.');
+  if (!video?.buffer) {
+    throw new Error(
+      'Source video could not be retrieved.'
+    );
   }
 
-  if (!audio || !audio.buffer) {
-    throw new Error('Source audio could not be retrieved.');
+  if (!audio?.buffer) {
+    throw new Error(
+      'Source audio could not be retrieved.'
+    );
   }
 
   const result = await lipSync.synchronizeDialogue({
@@ -106,15 +113,24 @@ async function processLipSync(job, payload) {
     enhanceFace: enhanceFace === true
   });
 
-  if (!result || !Buffer.isBuffer(result.video)) {
-    throw new Error('Lip-sync provider returned invalid video data.');
+  if (
+    !result ||
+    !Buffer.isBuffer(result.video) ||
+    result.video.length === 0
+  ) {
+    throw new Error(
+      'Lip-sync provider returned invalid video data.'
+    );
   }
+
+  const contentType =
+    result.contentType || 'video/mp4';
 
   const saved = await mediaService.saveMedia({
     userId: job.userId,
     category: 'videos',
     fileName: `lipsync-${job.id}.mp4`,
-    contentType: result.contentType || 'video/mp4',
+    contentType,
     buffer: result.video
   });
 
@@ -127,7 +143,7 @@ async function processLipSync(job, payload) {
     characterId: characterId || null,
     type: 'video',
     storageKey: saved.key,
-    contentType: saved.contentType,
+    contentType: saved.contentType || contentType,
     fileSize: saved.size,
     provider: result.provider || 'lipsync-worker'
   });
@@ -137,7 +153,7 @@ async function processLipSync(job, payload) {
     type: 'lipsync',
     storageKey: saved.key,
     assetId: asset.id,
-    contentType: saved.contentType,
+    contentType: saved.contentType || contentType,
     fileSize: saved.size
   };
 }
@@ -150,7 +166,9 @@ async function processRender(job, payload) {
     jobId: job.id
   });
 
-  if (!result || !getTaskId(result)) {
+  const taskId = getTaskId(result);
+
+  if (!taskId) {
     throw new Error(
       'Render worker did not return a valid task ID.'
     );
@@ -159,7 +177,7 @@ async function processRender(job, payload) {
   return {
     ...result,
     pending: true,
-    providerTaskId: getTaskId(result)
+    providerTaskId: String(taskId)
   };
 }
 
@@ -193,11 +211,23 @@ async function dispatchJob(job) {
 }
 
 async function handleJobFailure(job, error) {
-  const message = error?.message || 'Job processing failed.';
+  const message =
+    error?.message || 'Job processing failed.';
 
-  // If an external task was already submitted, keep the job
-  // Processing so the scheduler can continue monitoring it.
-  if (job.providerTaskId) {
+  let latestJob = job;
+
+  try {
+    latestJob = await jobQueue.getJob(job.id);
+  } catch (reloadError) {
+    // Keep the original job data if Airtable is unavailable.
+  }
+
+  if (
+    latestJob &&
+    latestJob.providerTaskId &&
+    latestJob.status !== 'Completed' &&
+    latestJob.status !== 'Cancelled'
+  ) {
     await jobQueue.updateJob(job.id, {
       status: 'Processing',
       error: message,
@@ -208,7 +238,7 @@ async function handleJobFailure(job, error) {
       success: false,
       pending: true,
       message,
-      providerTaskId: job.providerTaskId
+      providerTaskId: latestJob.providerTaskId
     };
   }
 
@@ -263,7 +293,7 @@ async function processJob(jobId) {
           providerTaskId: taskId || job.providerTaskId,
           provider: result.provider || job.provider,
           progress: Math.max(
-            job.progress || 0,
+            Number(job.progress) || 0,
             Number(result.progress) || 1
           ),
           outputPayload: result.outputPayload || {},
@@ -334,10 +364,13 @@ async function processQueue(limit = 5) {
     Math.min(Number(limit) || 5, 20)
   );
 
-  for (let i = 0; i < safeLimit; i += 1) {
+  for (let index = 0; index < safeLimit; index += 1) {
     const result = await processNextJob();
 
-    if (!result.processed && result.message === 'No queued jobs.') {
+    if (
+      !result.processed &&
+      result.message === 'No queued jobs.'
+    ) {
       break;
     }
 
@@ -358,5 +391,7 @@ module.exports = {
   processLipSync,
   processRender,
   handleJobFailure,
-  isPending
+  dispatchJob,
+  isPending,
+  getTaskId
 };
