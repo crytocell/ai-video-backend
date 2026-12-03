@@ -23,6 +23,10 @@ const ALLOWED_VIDEO_TYPES = [
   'video/webm'
 ];
 
+// ============================================
+// STATUS NORMALIZATION
+// ============================================
+
 function normalizeStatus(value) {
   const status = String(value || '').toLowerCase();
 
@@ -41,10 +45,17 @@ function normalizeStatus(value) {
 
   if (
     [
-      'failed',
-      'error',
       'cancelled',
       'canceled'
+    ].includes(status)
+  ) {
+    return 'Cancelled';
+  }
+
+  if (
+    [
+      'failed',
+      'error'
     ].includes(status)
   ) {
     return 'Failed';
@@ -52,6 +63,10 @@ function normalizeStatus(value) {
 
   return 'Processing';
 }
+
+// ============================================
+// PROVIDER ADAPTER
+// ============================================
 
 function getProviderAdapter(provider) {
   const name = String(provider || '')
@@ -92,6 +107,10 @@ function getProviderAdapter(provider) {
     `Unsupported video provider: ${provider || 'not specified'}`
   );
 }
+
+// ============================================
+// PRIVATE HOST VALIDATION
+// ============================================
 
 function isPrivateHostname(hostname) {
   const host = String(hostname || '')
@@ -142,6 +161,10 @@ function isPrivateHostname(hostname) {
 
   return false;
 }
+
+// ============================================
+// OUTPUT URL VALIDATION
+// ============================================
 
 function validateOutputUrl(outputUrl, providerBaseUrl) {
   if (!outputUrl || !providerBaseUrl) {
@@ -196,7 +219,10 @@ function validateOutputUrl(outputUrl, providerBaseUrl) {
   return output.toString();
 }
 
-// Supports ordinary provider responses and nested Gradio results.
+// ============================================
+// OUTPUT URL EXTRACTION
+// ============================================
+
 function getOutputUrl(result = {}) {
   if (!result || typeof result !== 'object') {
     return null;
@@ -249,6 +275,10 @@ function getOutputUrl(result = {}) {
   return null;
 }
 
+// ============================================
+// VIDEO DATA EXTRACTION
+// ============================================
+
 function getVideoBase64(result = {}) {
   return (
     result.videoBase64 ||
@@ -280,6 +310,10 @@ function getVideoBuffer(result = {}) {
   return null;
 }
 
+// ============================================
+// CONTENT TYPE VALIDATION
+// ============================================
+
 function getContentType(result = {}) {
   const contentType = String(
     result.contentType ||
@@ -304,6 +338,10 @@ function getContentType(result = {}) {
   return contentType;
 }
 
+// ============================================
+// PROVIDER TASK ID
+// ============================================
+
 function getTaskId(job) {
   return (
     job?.providerTaskId ||
@@ -312,7 +350,14 @@ function getTaskId(job) {
   );
 }
 
-async function downloadProviderVideo(outputUrl, providerBaseUrl) {
+// ============================================
+// DOWNLOAD PROVIDER VIDEO
+// ============================================
+
+async function downloadProviderVideo(
+  outputUrl,
+  providerBaseUrl
+) {
   const safeUrl = validateOutputUrl(
     outputUrl,
     providerBaseUrl
@@ -383,6 +428,10 @@ async function downloadProviderVideo(outputUrl, providerBaseUrl) {
   };
 }
 
+// ============================================
+// RECOVER SAVED VIDEO
+// ============================================
+
 async function getSavedVideo(job) {
   if (!job.storageKey) {
     return null;
@@ -393,6 +442,10 @@ async function getSavedVideo(job) {
     key: job.storageKey
   });
 }
+
+// ============================================
+// GET VIDEO DATA
+// ============================================
 
 async function getVideoData(result, adapter) {
   let buffer = getVideoBuffer(result);
@@ -440,6 +493,10 @@ async function getVideoData(result, adapter) {
   );
 }
 
+// ============================================
+// SAVE COMPLETED VIDEO
+// ============================================
+
 async function saveCompletedVideo(job, result = {}) {
   if (!job || !job.id || !job.userId) {
     throw new Error(
@@ -484,14 +541,20 @@ async function saveCompletedVideo(job, result = {}) {
       buffer: video.buffer
     });
 
-    if (!uploaded || !uploaded.success || !uploaded.key) {
+    if (
+      !uploaded ||
+      !uploaded.success ||
+      !uploaded.key
+    ) {
       throw new Error(
         'Unable to save generated video to storage.'
       );
     }
 
     storageKey = uploaded.key;
-    contentType = uploaded.contentType || video.contentType;
+    contentType =
+      uploaded.contentType || video.contentType;
+
     fileSize = uploaded.size || video.size;
 
     // Save the storage key before registering the asset.
@@ -564,6 +627,10 @@ async function saveCompletedVideo(job, result = {}) {
   };
 }
 
+// ============================================
+// MONITOR VIDEO
+// ============================================
+
 async function monitorVideo(job) {
   if (!job || !job.id) {
     throw new Error(
@@ -613,30 +680,40 @@ async function monitorVideo(job) {
 
   const status = normalizeStatus(providerStatus);
 
-  if (status === 'Failed') {
+  // Handle failed and cancelled provider tasks separately.
+  if (
+    status === 'Failed' ||
+    status === 'Cancelled'
+  ) {
     const message =
       result.error ||
       result.message ||
-      'Video generation failed.';
+      (
+        status === 'Cancelled'
+          ? 'Video generation was cancelled.'
+          : 'Video generation failed.'
+      );
 
     await jobQueue.updateJob(job.id, {
-      status: 'Failed',
+      status,
       error: String(message),
       workerHeartbeatAt: new Date().toISOString()
     });
 
     return {
-      success: false,
-      status: 'Failed',
+      success: status === 'Cancelled',
+      status,
       jobId: job.id,
       message
     };
   }
 
+  // Save completed provider output.
   if (status === 'Completed') {
     return saveCompletedVideo(job, result);
   }
 
+  // Provider is still processing.
   const progress = Math.max(
     1,
     Math.min(99, Number(result.progress) || 1)
@@ -658,6 +735,10 @@ async function monitorVideo(job) {
   };
 }
 
+// ============================================
+// LOCKED VIDEO MONITOR
+// ============================================
+
 async function monitorVideoLocked(job) {
   if (!job || !job.id) {
     throw new Error(
@@ -670,6 +751,10 @@ async function monitorVideoLocked(job) {
     async () => monitorVideo(job)
   );
 }
+
+// ============================================
+// EXPORTS
+// ============================================
 
 module.exports = {
   normalizeStatus,
