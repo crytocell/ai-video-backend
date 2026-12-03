@@ -6,23 +6,41 @@ const { getStore } = require('@netlify/blobs');
 
 const STORE_NAME = 'flow-ai-worker-locks';
 
-// A lock expires if it is not renewed within three minutes.
 const LOCK_TTL_MS = 3 * 60 * 1000;
 const HEARTBEAT_INTERVAL_MS = 45 * 1000;
 
+let storeInstance = null;
+
 function getLockStore() {
-  return getStore({
-    name: STORE_NAME,
-    consistency: 'strong'
+  if (!storeInstance) {
+    storeInstance = getStore({
+      name: STORE_NAME
+    });
+  }
+
+  return storeInstance;
+}
+
+function normalizeName(name) {
+  if (typeof name !== 'string' || !name.trim()) {
+    throw new Error('Lock name is required.');
+  }
+
+  return name.trim().replace(/[^a-zA-Z0-9_-]/g, '-');
+}
+
+function getLockKey(name) {
+  return `locks/${normalizeName(name)}.json`;
+}
+
+async function readLock(key) {
+  const store = getLockStore();
+
+  const lock = await store.get(key, {
+    type: 'json'
   });
-}
 
-function createOwnerToken() {
-  return crypto.randomUUID();
-}
-
-function lockKey(name) {
-  return `locks/${String(name).replace(/[^a-zA-Z0-9_-]/g, '_')}.json`;
+  return lock || null;
 }
 
 // ============================================
@@ -30,86 +48,48 @@ function lockKey(name) {
 // ============================================
 
 async function acquireLock(name) {
-  if (!name) {
-    throw new Error('A lock name is required.');
-  }
-
+  const key = getLockKey(name);
   const store = getLockStore();
-  const key = lockKey(name);
-  const ownerToken = createOwnerToken();
+
+  const existing = await readLock(key);
   const now = Date.now();
 
-  const newLock = {
-    name,
-    ownerToken,
-    acquiredAt: now,
-    renewedAt: now,
-    expiresAt: now + LOCK_TTL_MS
-  };
-
-  // First attempt: create a lock only if no lock exists.
-  const created = await store.setJSON(key, newLock, {
-    onlyIfNew: true
-  });
-
-  if (created.modified) {
-    return {
-      acquired: true,
-      name,
-      key,
-      ownerToken,
-      etag: created.etag
-    };
-  }
-
-  // A lock already exists. Read it with strong consistency.
-  const existing = await store.getWithMetadata(key, {
-    consistency: 'strong',
-    type: 'json'
-  });
-
-  if (!existing) {
-    // Another worker may have released it between operations.
-    return {
-      acquired: false,
-      name,
-      reason: 'Lock changed while being acquired.'
-    };
-  }
-
-  const currentLock = existing.data;
-
   if (
-    currentLock &&
-    Number(currentLock.expiresAt) > now
+    existing &&
+    existing.expiresAt &&
+    existing.expiresAt > now
   ) {
     return {
       acquired: false,
-      name,
-      reason: 'Another worker currently owns this lock.'
+      reason: 'LOCK_ALREADY_HELD',
+      name
     };
   }
 
-  // Existing lock has expired. Replace it only if its ETag
-  // still matches the version we just read.
-  const reclaimed = await store.setJSON(key, newLock, {
-    onlyIfMatch: existing.etag
+  const ownerToken = crypto.randomUUID();
+
+  const lock = {
+    name,
+    key,
+    ownerToken,
+    acquiredAt: now,
+    heartbeatAt: now,
+    expiresAt: now + LOCK_TTL_MS
+  };
+
+  await store.set(key, JSON.stringify(lock), {
+    metadata: {
+      name,
+      ownerToken
+    }
   });
-
-  if (!reclaimed.modified) {
-    return {
-      acquired: false,
-      name,
-      reason: 'Another worker reclaimed the expired lock.'
-    };
-  }
 
   return {
     acquired: true,
     name,
     key,
     ownerToken,
-    etag: reclaimed.etag
+    etag: null
   };
 }
 
@@ -118,40 +98,34 @@ async function acquireLock(name) {
 // ============================================
 
 async function renewLock(lock) {
-  if (!lock?.acquired || !lock.etag) {
+  if (!lock || !lock.key || !lock.ownerToken) {
     return false;
   }
 
   const store = getLockStore();
+  const existing = await readLock(lock.key);
 
-  const current = await store.getWithMetadata(lock.key, {
-    consistency: 'strong',
-    type: 'json'
-  });
-
-  if (!current || current.data?.ownerToken !== lock.ownerToken) {
+  if (
+    !existing ||
+    existing.ownerToken !== lock.ownerToken
+  ) {
     return false;
   }
 
   const now = Date.now();
 
-  const renewed = await store.setJSON(
-    lock.key,
-    {
-      ...current.data,
-      renewedAt: now,
-      expiresAt: now + LOCK_TTL_MS
-    },
-    {
-      onlyIfMatch: current.etag
+  const renewed = {
+    ...existing,
+    heartbeatAt: now,
+    expiresAt: now + LOCK_TTL_MS
+  };
+
+  await store.set(lock.key, JSON.stringify(renewed), {
+    metadata: {
+      name: lock.name,
+      ownerToken: lock.ownerToken
     }
-  );
-
-  if (!renewed.modified) {
-    return false;
-  }
-
-  lock.etag = renewed.etag;
+  });
 
   return true;
 }
@@ -161,48 +135,32 @@ async function renewLock(lock) {
 // ============================================
 
 async function releaseLock(lock) {
-  if (!lock?.acquired || !lock.etag) {
+  if (!lock || !lock.key || !lock.ownerToken) {
     return false;
   }
 
   const store = getLockStore();
+  const existing = await readLock(lock.key);
 
-  const current = await store.getWithMetadata(lock.key, {
-    consistency: 'strong',
-    type: 'json'
-  });
-
-  if (!current || current.data?.ownerToken !== lock.ownerToken) {
+  if (
+    !existing ||
+    existing.ownerToken !== lock.ownerToken
+  ) {
     return false;
   }
 
-  // Do not delete the lock key. Expire it using a conditional
-  // write so we cannot delete a newer worker's lock.
-  const now = Date.now();
+  await store.delete(lock.key);
 
-  const released = await store.setJSON(
-    lock.key,
-    {
-      ...current.data,
-      releasedAt: now,
-      renewedAt: now,
-      expiresAt: now
-    },
-    {
-      onlyIfMatch: current.etag
-    }
-  );
-
-  return released.modified;
+  return true;
 }
 
 // ============================================
-// RUN TASK WITH LEASED LOCK
+// RUN TASK WITH LOCK
 // ============================================
 
 async function withLock(name, task) {
   if (typeof task !== 'function') {
-    throw new Error('A lock task function is required.');
+    throw new Error('Lock task must be a function.');
   }
 
   const lock = await acquireLock(name);
@@ -210,35 +168,33 @@ async function withLock(name, task) {
   if (!lock.acquired) {
     return {
       acquired: false,
-      reason: lock.reason
+      reason: lock.reason || 'LOCK_NOT_ACQUIRED'
     };
   }
 
-  let heartbeatBusy = false;
   let lockLost = false;
+  let renewing = false;
 
   const heartbeat = setInterval(async () => {
-    if (heartbeatBusy || lockLost) return;
+    if (renewing || lockLost) return;
 
-    heartbeatBusy = true;
+    renewing = true;
 
     try {
       const renewed = await renewLock(lock);
 
       if (!renewed) {
         lockLost = true;
-
-        console.error(
-          `[WorkerLock] Lock ownership lost: ${name}`
-        );
       }
     } catch (error) {
       console.error(
-        `[WorkerLock] Heartbeat failed for ${name}:`,
+        '[WorkerLock] Heartbeat failed:',
         error.message
       );
+
+      lockLost = true;
     } finally {
-      heartbeatBusy = false;
+      renewing = false;
     }
   }, HEARTBEAT_INTERVAL_MS);
 
@@ -246,8 +202,10 @@ async function withLock(name, task) {
     heartbeat.unref();
   }
 
+  let result;
+
   try {
-    const result = await task({
+    result = await task({
       lock,
       isLockLost: () => lockLost
     });
@@ -261,23 +219,25 @@ async function withLock(name, task) {
     clearInterval(heartbeat);
 
     try {
-      const released = await releaseLock(lock);
-
-      if (!released) {
-        console.warn(
-          `[WorkerLock] Lock was not released because ownership changed: ${name}`
-        );
-      }
+      await releaseLock(lock);
     } catch (error) {
       console.error(
-        `[WorkerLock] Release failed for ${name}:`,
+        '[WorkerLock] Release failed:',
         error.message
       );
     }
   }
 }
 
+// ============================================
+// EXPORTS
+// ============================================
+
 module.exports = {
+  STORE_NAME,
+  LOCK_TTL_MS,
+  HEARTBEAT_INTERVAL_MS,
+
   acquireLock,
   renewLock,
   releaseLock,
