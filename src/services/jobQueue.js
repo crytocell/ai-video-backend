@@ -80,7 +80,11 @@ function formatJob(record) {
 }
 
 function validateJobInput(input) {
-  if (!input || typeof input !== 'object') {
+  if (
+    !input ||
+    typeof input !== 'object' ||
+    Array.isArray(input)
+  ) {
     throw new Error('Job input is required.');
   }
 
@@ -244,7 +248,11 @@ async function updateJob(jobId, updates = {}) {
     throw new Error('Job ID is required.');
   }
 
-  if (!updates || typeof updates !== 'object') {
+  if (
+    !updates ||
+    typeof updates !== 'object' ||
+    Array.isArray(updates)
+  ) {
     throw new Error('Job updates must be an object.');
   }
 
@@ -360,7 +368,10 @@ async function retryJob(jobId) {
   return updateJob(jobId, {
     status: 'Queued',
     progress: 0,
+    provider: null,
     providerTaskId: null,
+    storageKey: null,
+    videoUrl: null,
     error: null,
     workerStartedAt: null,
     workerHeartbeatAt: null,
@@ -385,6 +396,15 @@ async function cancelJob(jobId, userId) {
     job.status === 'Cancelled'
   ) {
     throw new Error('This job cannot be cancelled.');
+  }
+
+  if (
+    job.status === 'Processing' &&
+    job.providerTaskId
+  ) {
+    throw new Error(
+      'This job has already been submitted to a provider. Provider cancellation must be handled separately.'
+    );
   }
 
   return updateJob(jobId, {
