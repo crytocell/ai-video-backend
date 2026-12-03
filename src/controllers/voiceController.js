@@ -5,6 +5,7 @@ const { getTable } = require('../config/database');
 
 const MAX_DIALOGUE_LINES = 100;
 const MAX_TEXT_LENGTH = 3000;
+const MAX_TOTAL_TEXT_LENGTH = 30000;
 
 const ALLOWED_ACCENTS = ['American', 'British'];
 const ALLOWED_GENDERS = ['Male', 'Female', 'Neutral'];
@@ -52,7 +53,9 @@ function normalizeAccent(value) {
   );
 
   if (!match) {
-    throw new Error('Only American and British English accents are supported.');
+    throw new Error(
+      'Only American and British English accents are supported.'
+    );
   }
 
   return match;
@@ -140,8 +143,18 @@ async function findOwnedRecord(tableName, recordId, userId) {
 
   try {
     record = await getTable(tableName).find(String(recordId));
-  } catch {
-    return null;
+  } catch (error) {
+    // Only treat a genuine missing Airtable record as not found.
+    // Database and network failures must not silently become 404s.
+    if (
+      error.statusCode === 404 ||
+      error.status === 404 ||
+      error.error === 'NOT_FOUND'
+    ) {
+      return null;
+    }
+
+    throw error;
   }
 
   if (String(record.fields.UserId || '') !== String(userId)) {
@@ -186,7 +199,7 @@ async function getProfilesForCharacter(characterId, userId) {
 }
 
 function handleError(res, error) {
-  const status = error.statusCode || 400;
+  const status = error.statusCode || error.status || 400;
 
   return res.status(status).json({
     success: false,
@@ -274,7 +287,6 @@ async function createVoiceProfile(req, res) {
       CreatedAt: now
     });
 
-    // Characters.VoiceId stores the selected voice-profile record ID.
     await getTable('CHARACTERS').update(characterId, {
       VoiceId: record.id
     });
@@ -386,8 +398,6 @@ async function resolveVoiceProfile({
     return serializeVoice(profiles[0]);
   }
 
-  // Characters without a saved profile receive a default
-  // American Piper voice.
   return {
     id: null,
     characterId,
@@ -584,10 +594,27 @@ async function generateDialogue(req, res) {
       });
     }
 
+    // A supplied scene must belong to this user and this project.
+    if (sceneId) {
+      const scene = await findOwnedRecord(
+        'SCENES',
+        sceneId,
+        userId
+      );
+
+      if (!scene || String(scene.fields.ProjectId || '') !== projectId) {
+        return res.status(404).json({
+          success: false,
+          message: 'Scene was not found in this project.'
+        });
+      }
+    }
+
     const resolvedLines = [];
+    let totalTextLength = 0;
 
     for (const [index, line] of lines.entries()) {
-      if (!line || typeof line !== 'object') {
+      if (!line || typeof line !== 'object' || Array.isArray(line)) {
         throw new Error(`Dialogue line ${index + 1} is invalid.`);
       }
 
@@ -601,6 +628,14 @@ async function generateDialogue(req, res) {
         `Dialogue line ${index + 1} text`,
         MAX_TEXT_LENGTH
       );
+
+      totalTextLength += text.length;
+
+      if (totalTextLength > MAX_TOTAL_TEXT_LENGTH) {
+        throw new Error(
+          'Total dialogue text cannot exceed 30000 characters.'
+        );
+      }
 
       const character = await findOwnedRecord(
         'CHARACTERS',
