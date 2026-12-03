@@ -2,100 +2,73 @@
 'use strict';
 
 const {
-  requireWorkerSecret
-} = require('../../src/utils/workerAuth');
-
-const {
   runWorkerCycle
 } = require('../../src/workers/workerScheduler');
 
-// ============================================
-// RESPONSE HELPER
-// ============================================
+const {
+  requireWorkerSecret
+} = require('../../src/utils/workerAuth');
 
-function response(statusCode, data) {
-  return {
-    statusCode,
-    headers: {
-      'Content-Type': 'application/json',
-      'Cache-Control': 'no-store'
-    },
-    body: JSON.stringify(data)
-  };
-}
-
-// ============================================
-// BACKGROUND WORKER HANDLER
-// ============================================
-
-exports.handler = async function (event) {
+exports.handler = async (event) => {
   // Only POST requests are accepted.
   if (event.httpMethod !== 'POST') {
-    return response(405, {
-      success: false,
-      message: 'Method not allowed.'
-    });
-  }
-
-  // ========================================
-  // AUTHENTICATION
-  // ========================================
-
-  try {
-    await requireWorkerSecret(event);
-
-  } catch (error) {
-    console.error(
-      '[BackgroundWorker] Authentication failed:',
-      error.message
-    );
-
-    return response(
-      error.statusCode || 401,
-      {
+    return {
+      statusCode: 405,
+      headers: {
+        'Content-Type': 'application/json',
+        Allow: 'POST'
+      },
+      body: JSON.stringify({
         success: false,
-        message: error.message || 'Unauthorized.'
-      }
-    );
+        message: 'Method not allowed.'
+      })
+    };
   }
 
-  // ========================================
-  // RUN WORKER CYCLE
-  // ========================================
+  // Protect the worker endpoint.
+  const authResult = requireWorkerSecret(event);
+
+  if (!authResult || authResult.success === false) {
+    return {
+      statusCode: 401,
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        success: false,
+        message: 'Unauthorized worker request.'
+      })
+    };
+  }
 
   try {
-    console.log(
-      '[BackgroundWorker] Starting worker cycle.'
-    );
-
     const result = await runWorkerCycle({
       monitorLimit: 5
     });
 
-    console.log(
-      '[BackgroundWorker] Worker cycle finished:',
-      JSON.stringify(result)
-    );
-
-    // Netlify background functions use HTTP 202.
-    return response(202, {
-      success: true,
-      message: 'Worker cycle accepted.',
-      result
-    });
-
+    return {
+      statusCode: 200,
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store'
+      },
+      body: JSON.stringify(result)
+    };
   } catch (error) {
     console.error(
-      '[BackgroundWorker] Worker cycle failed:',
+      '[ProcessQueueBackground]',
       error
     );
 
-    return response(
-      error.statusCode || 500,
-      {
+    return {
+      statusCode: 500,
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
         success: false,
-        message: 'The background worker encountered an error.'
-      }
-    );
+        message: 'Worker cycle failed.'
+      })
+    };
   }
 };
