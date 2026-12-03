@@ -51,7 +51,9 @@ function validateStorageKey(key, label) {
     typeof key !== 'string' ||
     !key.trim() ||
     key.startsWith('/') ||
-    key.includes('..')
+    key.includes('..') ||
+    key.includes('\\') ||
+    key.includes('\0')
   ) {
     throw new Error(
       `${label} must contain a valid storage key.`
@@ -60,7 +62,11 @@ function validateStorageKey(key, label) {
 }
 
 function validateScene(scene, index) {
-  if (!scene || typeof scene !== 'object') {
+  if (
+    !scene ||
+    typeof scene !== 'object' ||
+    Array.isArray(scene)
+  ) {
     throw new Error(
       `Scene ${index + 1} is invalid.`
     );
@@ -96,7 +102,11 @@ function validateScene(scene, index) {
   for (let i = 0; i < audioTracks.length; i += 1) {
     const track = audioTracks[i];
 
-    if (!track || typeof track !== 'object') {
+    if (
+      !track ||
+      typeof track !== 'object' ||
+      Array.isArray(track)
+    ) {
       throw new Error(
         `Scene ${index + 1} audio track ${i + 1} is invalid.`
       );
@@ -127,8 +137,30 @@ function validateScene(scene, index) {
 // ============================================
 
 function buildRenderSpecification(payload) {
-  if (!payload || typeof payload !== 'object') {
+  if (
+    !payload ||
+    typeof payload !== 'object' ||
+    Array.isArray(payload)
+  ) {
     throw new Error('Render payload is required.');
+  }
+
+  const jobId = payload.jobId;
+
+  if (
+    typeof jobId !== 'string' ||
+    !jobId.trim()
+  ) {
+    throw new Error('Original Flow job ID is required.');
+  }
+
+  const userId = payload.userId;
+
+  if (
+    typeof userId !== 'string' ||
+    !userId.trim()
+  ) {
+    throw new Error('Render user ID is required.');
   }
 
   const scenes = payload.scenes;
@@ -178,8 +210,9 @@ function buildRenderSpecification(payload) {
   }
 
   return {
+    jobId: jobId.trim(),
     projectId: payload.projectId || null,
-    userId: payload.userId || null,
+    userId: userId.trim(),
 
     format,
     aspectRatio,
@@ -190,7 +223,6 @@ function buildRenderSpecification(payload) {
     scenes: normalizedScenes.map((scene) => ({
       sceneNumber: scene.sceneNumber,
       duration: scene.duration,
-
       videoStorageKey: scene.videoStorageKey,
 
       audioTracks: scene.audioTracks.map((track) => ({
@@ -252,8 +284,9 @@ async function createRenderJob(payload) {
 
   return {
     success: true,
-    pending: true,
-    status: result.status || 'queued',
+    pending: result.pending === true,
+    reused: result.reused === true,
+    status: result.status || 'Queued',
 
     taskId: String(taskId),
     providerTaskId: String(taskId),
