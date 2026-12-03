@@ -18,7 +18,9 @@ function isConfigured(url) {
 }
 
 function normalizeEndpoint(url) {
-  return String(url || '').trim().replace(/\/+$/, '');
+  return String(url || '')
+    .trim()
+    .replace(/\/+$/, '');
 }
 
 function getProviderConfigs() {
@@ -27,10 +29,12 @@ function getProviderConfigs() {
       id: PROVIDERS.HUGGINGFACE,
       name: 'Hugging Face LTX',
       endpoint: env.HF_VIDEO_SPACE_URL,
-      enabled: env.HF_GPU_ENABLED === true &&
+      enabled:
+        env.HF_GPU_ENABLED === true &&
         isConfigured(env.HF_VIDEO_SPACE_URL),
       priority: 1,
-      adapter: 'huggingfaceLtx'
+      adapter: 'huggingfaceLtx',
+      healthType: 'huggingface'
     },
     {
       id: PROVIDERS.LIGHTNING,
@@ -38,25 +42,85 @@ function getProviderConfigs() {
       endpoint: env.LIGHTNING_WORKER_URL,
       enabled: isConfigured(env.LIGHTNING_WORKER_URL),
       priority: 2,
-      adapter: 'lightningWorker'
+      adapter: 'lightningWorker',
+      healthType: 'worker'
     }
   ];
 }
 
-async function checkProviderHealth(provider) {
-  if (!provider.enabled || !isConfigured(provider.endpoint)) {
+async function checkHuggingFaceHealth(provider) {
+  const controller = new AbortController();
+
+  const timeout = setTimeout(
+    () => controller.abort(),
+    HEALTH_TIMEOUT_MS
+  );
+
+  try {
+    const endpoint = normalizeEndpoint(
+      provider.endpoint
+    );
+
+    const headers = {
+      Accept: 'application/json'
+    };
+
+    if (env.HF_TOKEN) {
+      headers.Authorization = `Bearer ${env.HF_TOKEN}`;
+    }
+
+    const response = await fetch(
+      `${endpoint}/gradio_api/openapi.json`,
+      {
+        method: 'GET',
+        headers,
+        signal: controller.signal
+      }
+    );
+
+    if (!response.ok) {
+      return {
+        ...provider,
+        available: false,
+        status: 'unavailable'
+      };
+    }
+
+    const data = await response.json();
+
+    const paths = data.paths || {};
+
+    const supportsVideoGeneration = Boolean(
+      paths['/run/text_to_video']
+    );
+
+    return {
+      ...provider,
+      available: supportsVideoGeneration,
+      status: supportsVideoGeneration
+        ? 'online'
+        : 'api_unavailable'
+    };
+  } catch (error) {
     return {
       ...provider,
       available: false,
-      status: 'disabled'
+      status: error.name === 'AbortError'
+        ? 'timeout'
+        : 'offline'
     };
+  } finally {
+    clearTimeout(timeout);
   }
+}
 
+async function checkWorkerHealth(provider) {
   const controller = new AbortController();
 
-  const timeout = setTimeout(() => {
-    controller.abort();
-  }, HEALTH_TIMEOUT_MS);
+  const timeout = setTimeout(
+    () => controller.abort(),
+    HEALTH_TIMEOUT_MS
+  );
 
   try {
     const endpoint = normalizeEndpoint(
@@ -67,10 +131,10 @@ async function checkProviderHealth(provider) {
       `${endpoint}/health`,
       {
         method: 'GET',
-        signal: controller.signal,
         headers: {
           Accept: 'application/json'
-        }
+        },
+        signal: controller.signal
       }
     );
 
@@ -92,6 +156,25 @@ async function checkProviderHealth(provider) {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+async function checkProviderHealth(provider) {
+  if (
+    !provider.enabled ||
+    !isConfigured(provider.endpoint)
+  ) {
+    return {
+      ...provider,
+      available: false,
+      status: 'disabled'
+    };
+  }
+
+  if (provider.healthType === 'huggingface') {
+    return checkHuggingFaceHealth(provider);
+  }
+
+  return checkWorkerHealth(provider);
 }
 
 async function getGpuProviders() {
