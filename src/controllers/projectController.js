@@ -1,26 +1,25 @@
 
+'use strict';
+
 const { getTable } = require('../config/database');
 
-const PROJECT_TABLE = 'PROJECTS';
+const PROJECTS_TABLE = 'PROJECTS';
 
-const allowedAspectRatios = ['16:9', '9:16', '1:1'];
+const ALLOWED_ASPECT_RATIOS = [
+  '16:9',
+  '9:16',
+  '1:1'
+];
+
+// ============================================
+// HELPERS
+// ============================================
 
 function getUserId(req) {
-  const userId = req.user?.id || req.user?.userId || req.user?.user_id;
-
-  if (!userId) {
-    const error = new Error('Authenticated user could not be identified.');
-    error.statusCode = 401;
-    throw error;
-  }
-
-  return userId;
-}
-
-function escapeFormula(value) {
-  return String(value)
-    .replace(/\\/g, '\\\\')
-    .replace(/'/g, "\\'");
+  return req.user?.id ||
+    req.user?.userId ||
+    req.user?.user_id ||
+    null;
 }
 
 function formatProject(record) {
@@ -28,100 +27,159 @@ function formatProject(record) {
 
   return {
     id: record.id,
+    userId: fields.UserId,
     name: fields.Name || '',
     description: fields.Description || '',
-    status: fields.Status || 'Draft',
+    status: fields.Status || 'Active',
     aspectRatio: fields.AspectRatio || '16:9',
     createdAt: fields.CreatedAt || null,
     updatedAt: fields.UpdatedAt || null
   };
 }
 
-function validateProjectInput(body, isUpdate = false) {
-  const errors = [];
-  const input = {};
-
-  if (!isUpdate || body.Name !== undefined || body.name !== undefined) {
-    const name = body.Name ?? body.name;
-
-    if (typeof name !== 'string' || !name.trim()) {
-      errors.push('Project name is required.');
-    } else if (name.trim().length > 100) {
-      errors.push('Project name cannot exceed 100 characters.');
-    } else {
-      input.Name = name.trim();
-    }
-  }
-
-  if (body.Description !== undefined || body.description !== undefined) {
-    const description = body.Description ?? body.description;
-
-    if (typeof description !== 'string' || description.length > 2000) {
-      errors.push('Description must be text and cannot exceed 2000 characters.');
-    } else {
-      input.Description = description.trim();
-    }
-  }
-
-  if (body.AspectRatio !== undefined || body.aspectRatio !== undefined) {
-    const aspectRatio = body.AspectRatio ?? body.aspectRatio;
-
-    if (!allowedAspectRatios.includes(aspectRatio)) {
-      errors.push('Aspect ratio must be 16:9, 9:16, or 1:1.');
-    } else {
-      input.AspectRatio = aspectRatio;
-    }
-  }
-
-  if (errors.length) {
-    const error = new Error(errors.join(' '));
-    error.statusCode = 400;
-    throw error;
-  }
-
-  return input;
+function isValidAspectRatio(value) {
+  return ALLOWED_ASPECT_RATIOS.includes(value);
 }
 
+function sendError(res, status, message) {
+  return res.status(status).json({
+    success: false,
+    message
+  });
+}
+
+async function findOwnedProject(projectId, userId) {
+  if (!projectId || !userId) {
+    return null;
+  }
+
+  const record = await getTable(PROJECTS_TABLE).find(projectId);
+
+  if (!record) {
+    return null;
+  }
+
+  if (String(record.fields.UserId) !== String(userId)) {
+    return null;
+  }
+
+  if (
+    String(record.fields.Status || 'Active').toLowerCase() ===
+    'archived'
+  ) {
+    return null;
+  }
+
+  return record;
+}
+
+// ============================================
 // CREATE PROJECT
-async function createProject(req, res, next) {
+// POST /api/projects
+// ============================================
+
+async function createProject(req, res) {
   try {
     const userId = getUserId(req);
-    const input = validateProjectInput(req.body || {});
+
+    if (!userId) {
+      return sendError(res, 401, 'Authentication required.');
+    }
+
+    const {
+      name,
+      description = '',
+      aspectRatio = '16:9'
+    } = req.body || {};
+
+    if (
+      typeof name !== 'string' ||
+      name.trim().length < 2 ||
+      name.trim().length > 100
+    ) {
+      return sendError(
+        res,
+        400,
+        'Project name must be between 2 and 100 characters.'
+      );
+    }
+
+    if (
+      typeof description !== 'string' ||
+      description.length > 2000
+    ) {
+      return sendError(
+        res,
+        400,
+        'Description must not exceed 2000 characters.'
+      );
+    }
+
+    if (!isValidAspectRatio(aspectRatio)) {
+      return sendError(
+        res,
+        400,
+        'Invalid aspect ratio. Use 16:9, 9:16, or 1:1.'
+      );
+    }
 
     const now = new Date().toISOString();
 
-    const record = await getTable(PROJECT_TABLE).create({
-      UserId: userId,
-      Name: input.Name,
-      Description: input.Description || '',
-      Status: 'Draft',
-      AspectRatio: input.AspectRatio || '16:9',
-      CreatedAt: now,
-      UpdatedAt: now
-    });
+    const records = await getTable(PROJECTS_TABLE).create([
+      {
+        fields: {
+          Name: name.trim(),
+          UserId: String(userId),
+          Description: description.trim(),
+          Status: 'Active',
+          AspectRatio: aspectRatio,
+          CreatedAt: now,
+          UpdatedAt: now
+        }
+      }
+    ]);
 
     return res.status(201).json({
       success: true,
       message: 'Project created successfully.',
-      project: formatProject(record)
+      project: formatProject(records[0])
     });
+
   } catch (error) {
-    next(error);
+    console.error('Create project error:', error);
+
+    return sendError(
+      res,
+      500,
+      'Unable to create project right now.'
+    );
   }
 }
 
-// GET ALL PROJECTS BELONGING TO THE LOGGED-IN USER
-async function getProjects(req, res, next) {
+// ============================================
+// GET ALL USER PROJECTS
+// GET /api/projects
+// ============================================
+
+async function getProjects(req, res) {
   try {
     const userId = getUserId(req);
-    const safeUserId = escapeFormula(userId);
 
-    const records = await getTable(PROJECT_TABLE)
+    if (!userId) {
+      return sendError(res, 401, 'Authentication required.');
+    }
+
+    const records = await getTable(PROJECTS_TABLE)
       .select({
         filterByFormula:
-          `AND({UserId}='${safeUserId}', {Status}!='Archived')`,
-        sort: [{ field: 'CreatedAt', direction: 'desc' }],
-        maxRecords: 100
+          `AND({UserId}='${String(userId).replace(/\\/g, '\\\\').replace(/'/g, "\\'")}', {Status}!='Archived')`,
+        sort: [
+          {
+            field: 'UpdatedAt',
+            direction: 'desc'
+          }
+        ],
+        pageSize: 100
       })
       .all();
 
@@ -130,127 +188,212 @@ async function getProjects(req, res, next) {
       count: records.length,
       projects: records.map(formatProject)
     });
+
   } catch (error) {
-    next(error);
+    console.error('Get projects error:', error);
+
+    return sendError(
+      res,
+      500,
+      'Unable to retrieve projects right now.'
+    );
   }
 }
 
+// ============================================
 // GET ONE PROJECT
-async function getProject(req, res, next) {
+// GET /api/projects/:projectId
+// ============================================
+
+async function getProject(req, res) {
   try {
     const userId = getUserId(req);
     const { projectId } = req.params;
 
-    if (!projectId) {
-      return res.status(400).json({
-        success: false,
-        message: 'Project ID is required.'
-      });
+    if (!userId) {
+      return sendError(res, 401, 'Authentication required.');
     }
 
-    const record = await getTable(PROJECT_TABLE).find(projectId);
+    const project = await findOwnedProject(projectId, userId);
 
-    if (
-      record.fields.UserId !== userId ||
-      record.fields.Status === 'Archived'
-    ) {
-      return res.status(404).json({
-        success: false,
-        message: 'Project not found.'
-      });
+    if (!project) {
+      return sendError(res, 404, 'Project not found.');
     }
 
     return res.status(200).json({
       success: true,
-      project: formatProject(record)
+      project: formatProject(project)
     });
-  } catch (error) {
-    if (error.statusCode) return next(error);
 
-    if (error.statusCode === 404 || error.status === 404) {
-      return res.status(404).json({
-        success: false,
-        message: 'Project not found.'
-      });
+  } catch (error) {
+    console.error('Get project error:', error);
+
+    if (error.statusCode === 404) {
+      return sendError(res, 404, 'Project not found.');
     }
 
-    next(error);
+    return sendError(
+      res,
+      500,
+      'Unable to retrieve this project.'
+    );
   }
 }
 
+// ============================================
 // UPDATE PROJECT
-async function updateProject(req, res, next) {
+// PUT /api/projects/:projectId
+// ============================================
+
+async function updateProject(req, res) {
   try {
     const userId = getUserId(req);
     const { projectId } = req.params;
-    const input = validateProjectInput(req.body || {}, true);
 
-    if (!Object.keys(input).length) {
-      return res.status(400).json({
-        success: false,
-        message: 'Provide at least one project field to update.'
-      });
+    if (!userId) {
+      return sendError(res, 401, 'Authentication required.');
     }
 
-    const table = getTable(PROJECT_TABLE);
-    const existing = await table.find(projectId);
+    const project = await findOwnedProject(projectId, userId);
 
-    if (
-      existing.fields.UserId !== userId ||
-      existing.fields.Status === 'Archived'
-    ) {
-      return res.status(404).json({
-        success: false,
-        message: 'Project not found.'
-      });
+    if (!project) {
+      return sendError(res, 404, 'Project not found.');
     }
 
-    input.UpdatedAt = new Date().toISOString();
+    const {
+      name,
+      description,
+      aspectRatio
+    } = req.body || {};
 
-    const updated = await table.update(projectId, input);
+    const updates = {};
+
+    if (name !== undefined) {
+      if (
+        typeof name !== 'string' ||
+        name.trim().length < 2 ||
+        name.trim().length > 100
+      ) {
+        return sendError(
+          res,
+          400,
+          'Project name must be between 2 and 100 characters.'
+        );
+      }
+
+      updates.Name = name.trim();
+    }
+
+    if (description !== undefined) {
+      if (
+        typeof description !== 'string' ||
+        description.length > 2000
+      ) {
+        return sendError(
+          res,
+          400,
+          'Description must not exceed 2000 characters.'
+        );
+      }
+
+      updates.Description = description.trim();
+    }
+
+    if (aspectRatio !== undefined) {
+      if (!isValidAspectRatio(aspectRatio)) {
+        return sendError(
+          res,
+          400,
+          'Invalid aspect ratio. Use 16:9, 9:16, or 1:1.'
+        );
+      }
+
+      updates.AspectRatio = aspectRatio;
+    }
+
+    if (Object.keys(updates).length === 0) {
+      return sendError(
+        res,
+        400,
+        'Provide at least one valid field to update.'
+      );
+    }
+
+    updates.UpdatedAt = new Date().toISOString();
+
+    const updatedRecords = await getTable(PROJECTS_TABLE).update([
+      {
+        id: project.id,
+        fields: updates
+      }
+    ]);
 
     return res.status(200).json({
       success: true,
       message: 'Project updated successfully.',
-      project: formatProject(updated)
+      project: formatProject(updatedRecords[0])
     });
+
   } catch (error) {
-    next(error);
+    console.error('Update project error:', error);
+
+    return sendError(
+      res,
+      500,
+      'Unable to update project right now.'
+    );
   }
 }
 
+// ============================================
 // ARCHIVE PROJECT
-async function deleteProject(req, res, next) {
+// DELETE /api/projects/:projectId
+// ============================================
+
+async function deleteProject(req, res) {
   try {
     const userId = getUserId(req);
     const { projectId } = req.params;
 
-    const table = getTable(PROJECT_TABLE);
-    const existing = await table.find(projectId);
-
-    if (
-      existing.fields.UserId !== userId ||
-      existing.fields.Status === 'Archived'
-    ) {
-      return res.status(404).json({
-        success: false,
-        message: 'Project not found.'
-      });
+    if (!userId) {
+      return sendError(res, 401, 'Authentication required.');
     }
 
-    await table.update(projectId, {
-      Status: 'Archived',
-      UpdatedAt: new Date().toISOString()
-    });
+    const project = await findOwnedProject(projectId, userId);
+
+    if (!project) {
+      return sendError(res, 404, 'Project not found.');
+    }
+
+    await getTable(PROJECTS_TABLE).update([
+      {
+        id: project.id,
+        fields: {
+          Status: 'Archived',
+          UpdatedAt: new Date().toISOString()
+        }
+      }
+    ]);
 
     return res.status(200).json({
       success: true,
       message: 'Project archived successfully.'
     });
+
   } catch (error) {
-    next(error);
+    console.error('Archive project error:', error);
+
+    return sendError(
+      res,
+      500,
+      'Unable to archive project right now.'
+    );
   }
 }
+
+// ============================================
+// EXPORTS
+// ============================================
 
 module.exports = {
   createProject,
