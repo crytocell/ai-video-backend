@@ -2,6 +2,7 @@
 'use strict';
 
 const express = require('express');
+const crypto = require('crypto');
 
 const app = express();
 
@@ -32,8 +33,6 @@ function verifyWorkerSecret(req, res, next) {
       message: 'Unauthorized worker request.'
     });
   }
-
-  const crypto = require('crypto');
 
   const valid = crypto.timingSafeEqual(
     Buffer.from(provided),
@@ -102,34 +101,26 @@ app.post('/', verifyWorkerSecret, async (req, res) => {
       });
     }
 
-    const contents = [];
-
-    if (system.trim()) {
-      contents.push({
+    const requestBody = {
+      contents: [{
         role: 'user',
-        parts: [{ text: system }]
-      });
-
-      contents.push({
-        role: 'model',
-        parts: [{
-          text: 'I will follow these instructions when responding.'
-        }]
-      });
-    }
-
-    contents.push({
-      role: 'user',
-      parts: [{ text: prompt.trim() }]
-    });
-
-    const generationConfig = {
-      temperature: 0.7,
-      maxOutputTokens: MAX_OUTPUT_TOKENS
+        parts: [{ text: prompt.trim() }]
+      }],
+      generationConfig: {
+        temperature: 0.7,
+        maxOutputTokens: MAX_OUTPUT_TOKENS
+      }
     };
 
+    if (system.trim()) {
+      requestBody.systemInstruction = {
+        parts: [{ text: system }]
+      };
+    }
+
     if (responseFormat === 'json') {
-      generationConfig.responseMimeType = 'application/json';
+      requestBody.generationConfig.responseMimeType =
+        'application/json';
     }
 
     const response = await fetch(
@@ -140,10 +131,7 @@ app.post('/', verifyWorkerSecret, async (req, res) => {
           'Content-Type': 'application/json',
           'x-goog-api-key': GEMINI_API_KEY
         },
-        body: JSON.stringify({
-          contents,
-          generationConfig
-        }),
+        body: JSON.stringify(requestBody),
         signal: AbortSignal.timeout(110000)
       }
     );
@@ -151,15 +139,13 @@ app.post('/', verifyWorkerSecret, async (req, res) => {
     const data = await response.json();
 
     if (!response.ok) {
-      const message =
-        data.error?.message ||
-        `Gemini API returned HTTP ${response.status}.`;
-
       return res.status(
         response.status === 429 ? 429 : 502
       ).json({
         success: false,
-        message
+        message:
+          data.error?.message ||
+          `Gemini API returned HTTP ${response.status}.`
       });
     }
 
@@ -177,7 +163,10 @@ app.post('/', verifyWorkerSecret, async (req, res) => {
       });
     }
 
-    if (Buffer.byteLength(text, 'utf8') > 2 * 1024 * 1024) {
+    if (
+      Buffer.byteLength(text, 'utf8') >
+      2 * 1024 * 1024
+    ) {
       return res.status(502).json({
         success: false,
         message: 'Generated response is too large.'
@@ -192,7 +181,8 @@ app.post('/', verifyWorkerSecret, async (req, res) => {
     });
 
   } catch (error) {
-    const timedOut = error.name === 'TimeoutError' ||
+    const timedOut =
+      error.name === 'TimeoutError' ||
       error.name === 'AbortError';
 
     return res.status(timedOut ? 504 : 500).json({
@@ -205,5 +195,7 @@ app.post('/', verifyWorkerSecret, async (req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Flow text worker listening on port ${PORT}`);
+  console.log(
+    `Flow text worker listening on port ${PORT}`
+  );
 });
