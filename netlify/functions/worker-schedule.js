@@ -1,61 +1,74 @@
 
 'use strict';
 
-const env = require('../../src/config/env');
-
 exports.handler = async function () {
-  try {
-    const appUrl = String(env.APP_URL || '').replace(/\/+$/, '');
-    const workerSecret = String(env.WORKER_SECRET || '');
+  const appUrl = (
+    process.env.APP_URL ||
+    process.env.URL ||
+    ''
+  ).replace(/\/+$/, '');
 
-    if (!appUrl || !workerSecret) {
-      throw new Error(
-        'APP_URL or WORKER_SECRET is not configured.'
-      );
-    }
+  const workerSecret = process.env.WORKER_SECRET;
 
-    const endpoint =
-      `${appUrl}/.netlify/functions/process-queue-background`;
-
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'X-Worker-Secret': workerSecret,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        source: 'scheduled-worker'
-      }),
-      signal: AbortSignal.timeout(15000)
-    });
-
-    if (response.status !== 202) {
-      throw new Error(
-        `Background worker invocation returned HTTP ${response.status}.`
-      );
-    }
-
-    console.log('Background worker successfully triggered.');
-
-    return {
-      statusCode: 200,
-      body: JSON.stringify({
-        success: true,
-        message: 'Worker triggered.'
-      })
-    };
-  } catch (error) {
-    console.error(
-      'Scheduled worker failed:',
-      error.message
-    );
+  if (!appUrl || !workerSecret) {
+    console.error('Missing APP_URL/URL or WORKER_SECRET.');
 
     return {
       statusCode: 500,
       body: JSON.stringify({
         success: false,
-        message: 'Unable to trigger background worker.'
+        message: 'Worker schedule configuration is missing.'
       })
     };
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => {
+    controller.abort();
+  }, 15000);
+
+  try {
+    const response = await fetch(
+      `${appUrl}/.netlify/functions/process-queue-background`,
+      {
+        method: 'POST',
+        headers: {
+          'X-Worker-Secret': workerSecret,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          source: 'scheduled-worker'
+        }),
+        signal: controller.signal
+      }
+    );
+
+    if (response.status !== 202 && !response.ok) {
+      const responseText = await response.text();
+
+      throw new Error(
+        `Worker trigger failed (${response.status}): ${responseText}`
+      );
+    }
+
+    return {
+      statusCode: 200,
+      body: JSON.stringify({
+        success: true,
+        message: 'Background worker triggered.'
+      })
+    };
+  } catch (error) {
+    console.error('Scheduled worker trigger failed:', error);
+
+    return {
+      statusCode: 500,
+      body: JSON.stringify({
+        success: false,
+        message: error.message || 'Unable to trigger worker.'
+      })
+    };
+  } finally {
+    clearTimeout(timeout);
   }
 };
