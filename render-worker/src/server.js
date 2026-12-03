@@ -26,6 +26,8 @@ const app = express();
 const PORT = Number(process.env.PORT) || 10000;
 const MEDIA_STORE = 'flow-ai-media';
 
+const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
+
 const activeTasks = new Set();
 
 const LOCK_RENEW_INTERVAL = 60 * 1000;
@@ -63,7 +65,7 @@ function requireWorkerSecret(req, res, next) {
     req.headers['x-worker-secret'] || ''
   ).trim();
 
-  if (!expectedSecret) {
+  if (!expectedSecret || expectedSecret.length < 32) {
     return res.status(500).json({
       success: false,
       message: 'Worker authentication is not configured.'
@@ -112,11 +114,22 @@ function getMediaStore() {
   });
 }
 
+// Preserve the original user ID.
+// This must match renderEngine.js and mediaService.js.
 function getSafeUserId(userId) {
-  return String(userId).replace(
-    /[^a-zA-Z0-9_-]/g,
-    '_'
-  );
+  if (
+    typeof userId !== 'string' ||
+    !userId.trim() ||
+    userId.length > 200 ||
+    userId !== userId.trim() ||
+    userId.includes('/') ||
+    userId.includes('\\') ||
+    userId.includes('\0')
+  ) {
+    throw new Error('Invalid render user ID.');
+  }
+
+  return userId;
 }
 
 function validateTaskId(taskId) {
@@ -124,6 +137,29 @@ function validateTaskId(taskId) {
     typeof taskId === 'string' &&
     /^[a-f0-9-]{36}$/i.test(taskId)
   );
+}
+
+function validateOutputStorageKey(storageKey, userId) {
+  if (
+    typeof storageKey !== 'string' ||
+    !storageKey.trim() ||
+    storageKey.startsWith('/') ||
+    storageKey.includes('..') ||
+    storageKey.includes('\\') ||
+    storageKey.includes('\0')
+  ) {
+    throw new Error('Invalid render output storage key.');
+  }
+
+  const expectedPrefix = `${userId}/exports/`;
+
+  if (!storageKey.startsWith(expectedPrefix)) {
+    throw new Error(
+      'Render output does not belong to the requested user.'
+    );
+  }
+
+  return storageKey;
 }
 
 // ============================================
@@ -151,7 +187,6 @@ async function executeRender(taskId, payload) {
   let lockLost = false;
 
   try {
-    // Only one worker can claim this task.
     lockToken = await acquireRenderLock(taskId);
 
     if (!lockToken) {
@@ -285,7 +320,6 @@ async function executeRender(taskId, payload) {
       error.message
     );
 
-    // Never let an old worker overwrite a newer owner's result.
     if (!lockLost && lockToken) {
       try {
         await updateJob(taskId, {
@@ -312,7 +346,6 @@ async function executeRender(taskId, payload) {
       await renewalPromise;
     }
 
-    // releaseRenderLock checks ownership before releasing.
     if (lockToken) {
       try {
         await releaseRenderLock(lockToken);
@@ -529,35 +562,19 @@ app.get(
         });
       }
 
-      const userId = String(
-        job.payload && job.payload.userId || ''
+      const userId = getSafeUserId(
+        String(job.payload && job.payload.userId || '')
       );
 
-      if (!userId) {
-        return res.status(400).json({
-          success: false,
-          message: 'Render task has no user ID.'
-        });
-      }
-
-      const expectedPrefix =
-        `${getSafeUserId(userId)}/exports/`;
-
-      if (
-        !job.storageKey.startsWith(expectedPrefix) ||
-        job.storageKey.includes('..') ||
-        job.storageKey.includes('\\')
-      ) {
-        return res.status(403).json({
-          success: false,
-          message: 'Invalid render output storage key.'
-        });
-      }
+      const storageKey = validateOutputStorageKey(
+        job.storageKey,
+        userId
+      );
 
       const store = getMediaStore();
 
       const data = await store.get(
-        job.storageKey,
+        storageKey,
         {
           type: 'arrayBuffer'
         }
@@ -576,6 +593,13 @@ app.get(
         return res.status(404).json({
           success: false,
           message: 'Rendered video file is empty.'
+        });
+      }
+
+      if (buffer.length > MAX_DOWNLOAD_BYTES) {
+        return res.status(413).json({
+          success: false,
+          message: 'Rendered video exceeds the download limit.'
         });
       }
 
