@@ -2,11 +2,25 @@
 'use strict';
 
 const express = require('express');
-const { generateScript } = require('../controllers/scriptController');
-const { protect } = require('../middleware/auth');
+
+const {
+  protect
+} = require('../middleware/auth');
+
+const {
+  createScript,
+  getScript
+} = require('../controllers/scriptController');
 
 const router = express.Router();
 
-router.post('/generate', protect, generateScript);
+// All screenplay routes require authentication.
+router.use(protect);
+
+// Create screenplay and save storyboard.
+router.post('/', createScript);
+
+// Retrieve a project's screenplay and storyboard.
+router.get('/:projectId', getScript);
 
 module.exports = router;
