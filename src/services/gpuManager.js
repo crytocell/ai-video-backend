@@ -1,148 +1,137 @@
 
-const {
-  getConfiguredProviders,
-  getPublicProviders
-} = require('../config/gpuProviders');
+'use strict';
 
-const HEALTH_TIMEOUT_MS = 10000;
+const env = require('../config/env');
 
-const checkProvider = async (provider) => {
-  const startedAt = Date.now();
-
-  try {
-    if (!provider.endpoint) {
-      return {
-        id: provider.id,
-        name: provider.name,
-        status: 'not_configured',
-        responseTimeMs: 0
-      };
-    }
-
-    const headers = {};
-
-    if (provider.token) {
-      headers.Authorization = `Bearer ${provider.token}`;
-    }
-
-    const response = await fetch(provider.endpoint, {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS),
-      redirect: 'follow'
-    });
-
-    let status = 'offline';
-
-    if (response.status === 429 || response.status === 503) {
-      status = 'busy';
-    } else if (
-      response.status === 401 ||
-      response.status === 403
-    ) {
-      status = 'authentication_error';
-    } else if (response.ok) {
-      status = 'reachable';
-    }
-
-    return {
-      id: provider.id,
-      name: provider.name,
-      status,
-      reachable: response.ok,
-      gpuReady: false,
-      httpStatus: response.status,
-      responseTimeMs: Date.now() - startedAt,
-      message: status === 'reachable'
-        ? 'Endpoint responded. GPU capacity has not been verified.'
-        : status
-    };
-
-  } catch (error) {
-    return {
-      id: provider.id,
-      name: provider.name,
-      status: error.name === 'TimeoutError'
-        ? 'timeout'
-        : 'unreachable',
-      reachable: false,
-      gpuReady: false,
-      error: error.name === 'TimeoutError'
-        ? 'Provider health check timed out'
-        : 'Provider could not be reached',
-      responseTimeMs: Date.now() - startedAt
-    };
-  }
+const PROVIDERS = {
+  HUGGINGFACE: 'huggingface-ltx',
+  LIGHTNING: 'lightning-worker'
 };
 
-async function getGpuStatus() {
-  const configured = getConfiguredProviders();
-
-  const health = await Promise.all(
-    configured.map(checkProvider)
-  );
-
-  const reachableCount = health.filter(
-    item => item.reachable
-  ).length;
-
-  return {
-    providers: getPublicProviders(),
-    health,
-    configuredCount: configured.length,
-    reachableCount,
-    gpuReadyCount: health.filter(
-      item => item.gpuReady === true
-    ).length,
-    checkedAt: new Date().toISOString()
-  };
+function isConfigured(url) {
+  return typeof url === 'string' && url.trim().length > 0;
 }
 
-async function selectGpuProvider(options = {}) {
-  const {
-    excludedProviders = []
-  } = options;
+function getProviderConfigs() {
+  return [
+    {
+      id: PROVIDERS.HUGGINGFACE,
+      name: 'Hugging Face LTX',
+      endpoint: env.HF_VIDEO_SPACE_URL,
+      enabled: env.HF_GPU_ENABLED === true,
+      priority: 1,
+      adapter: 'huggingfaceLtx'
+    },
+    {
+      id: PROVIDERS.LIGHTNING,
+      name: 'Lightning Worker',
+      endpoint: env.LIGHTNING_WORKER_URL,
+      enabled: isConfigured(env.LIGHTNING_WORKER_URL),
+      priority: 2,
+      adapter: 'lightningWorker'
+    }
+  ];
+}
 
-  const configured = getConfiguredProviders()
-    .filter(provider =>
-      !excludedProviders.includes(provider.id)
+async function checkProviderHealth(provider) {
+  if (!provider.enabled || !isConfigured(provider.endpoint)) {
+    return {
+      ...provider,
+      available: false,
+      status: 'disabled'
+    };
+  }
+
+  try {
+    const controller = new AbortController();
+
+    const timeout = setTimeout(
+      () => controller.abort(),
+      10000
     );
 
-  if (!configured.length) {
+    try {
+      const response = await fetch(
+        `${provider.endpoint.replace(/\/+$/, '')}/health`,
+        {
+          method: 'GET',
+          signal: controller.signal,
+          headers: {
+            Accept: 'application/json'
+          }
+        }
+      );
+
+      return {
+        ...provider,
+        available: response.ok,
+        status: response.ok ? 'online' : 'unavailable'
+      };
+    } finally {
+      clearTimeout(timeout);
+    }
+  } catch (error) {
+    return {
+      ...provider,
+      available: false,
+      status: error.name === 'AbortError'
+        ? 'timeout'
+        : 'offline'
+    };
+  }
+}
+
+async function getGpuProviders() {
+  const configs = getProviderConfigs();
+
+  return Promise.all(
+    configs.map(checkProviderHealth)
+  );
+}
+
+async function selectGpuProvider() {
+  const providers = await getGpuProviders();
+
+  const available = providers
+    .filter(provider => provider.available)
+    .sort((a, b) => a.priority - b.priority);
+
+  if (!available.length) {
     const error = new Error(
-      'No eligible GPU providers are configured'
+      'No video generation workers are currently available.'
     );
 
-    error.status = 503;
+    error.statusCode = 503;
     throw error;
   }
 
-  for (const provider of configured) {
-    const health = await checkProvider(provider);
+  return {
+    provider: available[0].id,
+    providers
+  };
+}
 
-    // Reachability alone does not establish GPU availability.
-    // A provider-specific generation adapter must verify
-    // actual capacity when submitting a job.
+async function getGpuStatus() {
+  const providers = await getGpuProviders();
 
-    if (health.status === 'reachable') {
-      return {
-        provider,
-        health,
-        capacityVerified: false
-      };
-    }
-  }
-
-  const error = new Error(
-    'No configured GPU provider can currently be reached'
-  );
-
-  error.status = 503;
-  throw error;
+  return {
+    enabled: providers.some(provider => provider.enabled),
+    available: providers.some(provider => provider.available),
+    providers: providers.map(provider => ({
+      id: provider.id,
+      name: provider.name,
+      enabled: provider.enabled,
+      available: provider.available,
+      status: provider.status,
+      priority: provider.priority
+    }))
+  };
 }
 
 module.exports = {
-  checkProvider,
-  getGpuStatus,
-  selectGpuProvider
+  PROVIDERS,
+  getProviderConfigs,
+  getGpuProviders,
+  selectGpuProvider,
+  getGpuStatus
 };
