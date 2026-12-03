@@ -1,10 +1,7 @@
 
 'use strict';
 
-const {
-  getTable,
-  TABLES
-} = require('../config/database');
+const { getTable, TABLES } = require('../config/database');
 
 const {
   processNextJob
@@ -15,242 +12,171 @@ const {
 } = require('./renderStatusMonitor');
 
 const {
+  monitorVideo
+} = require('./videoStatusMonitor');
+
+const {
   withLock
 } = require('../services/workerLock');
 
-const DEFAULT_MONITOR_LIMIT = 5;
-const MAX_MONITOR_LIMIT = 20;
+const POLL_LIMIT = 50;
 
-// ============================================
-// HELPERS
-// ============================================
+function parseJob(record) {
+  const fields = record.fields || {};
 
-function normalizeLimit(value) {
-  const parsed = Number(value);
+  let outputPayload = {};
+  let inputPayload = {};
 
-  if (!Number.isFinite(parsed) || parsed < 1) {
-    return DEFAULT_MONITOR_LIMIT;
+  try {
+    outputPayload = fields.OutputPayload
+      ? JSON.parse(fields.OutputPayload)
+      : {};
+  } catch (_) {
+    outputPayload = {};
   }
 
-  return Math.min(
-    Math.floor(parsed),
-    MAX_MONITOR_LIMIT
-  );
-}
-
-function getJobTable() {
-  return getTable(TABLES.GENERATION_JOBS);
-}
-
-function formatRenderJob(record) {
-  const fields = record.fields || {};
+  try {
+    inputPayload = fields.InputPayload
+      ? JSON.parse(fields.InputPayload)
+      : {};
+  } catch (_) {
+    inputPayload = {};
+  }
 
   return {
     id: record.id,
-    userId: fields.UserId || null,
-    projectId: fields.ProjectId || null,
-    sceneId: fields.SceneId || null,
-    jobType: fields.JobType || null,
-    provider: fields.Provider || null,
-    providerTaskId: fields.ProviderTaskId || null,
-    model: fields.Model || null,
-    status: fields.Status || null,
+    userId: fields.UserId,
+    projectId: fields.ProjectId,
+    sceneId: fields.SceneId,
+    jobType: fields.JobType,
+    provider: fields.Provider,
+    providerTaskId: fields.ProviderTaskId,
+    model: fields.Model,
+    status: fields.Status,
     progress: Number(fields.Progress) || 0,
-    workerHeartbeatAt: fields.WorkerHeartbeatAt || null,
-    createdAt: fields.CreatedAt || null
+    duration: Number(fields.Duration) || inputPayload.duration || null,
+    inputPayload,
+    outputPayload,
+    error: fields.Error,
+    createdAt: fields.CreatedAt
   };
 }
 
-// ============================================
-// FIND ACTIVE RENDER JOBS
-// ============================================
+async function getActiveJobs(jobType) {
+  const table = getTable(TABLES.GENERATION_JOBS);
 
-async function getProcessingRenderJobs(limit = DEFAULT_MONITOR_LIMIT) {
-  const maxRecords = normalizeLimit(limit);
-
-  const table = getJobTable();
+  const formula = jobType
+    ? `AND({Status}='Processing',{JobType}='${jobType}',{ProviderTaskId}!='')`
+    : `AND({Status}='Processing',{ProviderTaskId}!='')`;
 
   const records = await table.select({
-    filterByFormula:
-      "AND({Status}='Processing',{JobType}='render',{ProviderTaskId}!='')",
-
-    maxRecords,
-
+    filterByFormula: formula,
+    maxRecords: POLL_LIMIT,
     sort: [
       {
-        field: 'WorkerHeartbeatAt',
+        field: 'CreatedAt',
         direction: 'asc'
       }
     ]
-  }).all();
+  }).firstPage();
 
-  return records.map(formatRenderJob);
+  return records.map(parseJob);
 }
 
-// ============================================
-// MONITOR ACTIVE RENDERS
-// ============================================
-
-async function monitorActiveRenders(limit = DEFAULT_MONITOR_LIMIT) {
-  const jobs = await getProcessingRenderJobs(limit);
+async function monitorActiveVideos() {
+  const jobs = await getActiveJobs('video');
 
   const results = [];
-  const errors = [];
 
   for (const job of jobs) {
     try {
-      const result = await monitorRender(job.id);
+      results.push({
+        jobId: job.id,
+        result: await monitorVideo(job)
+      });
+    } catch (error) {
+      console.error(
+        `Video monitoring failed for ${job.id}:`,
+        error.message
+      );
 
       results.push({
         jobId: job.id,
-        ...result
+        success: false,
+        error: error.message
+      });
+    }
+  }
+
+  return results;
+}
+
+async function monitorActiveRenders() {
+  const jobs = await getActiveJobs('render');
+
+  const results = [];
+
+  for (const job of jobs) {
+    try {
+      results.push({
+        jobId: job.id,
+        result: await monitorRender(job)
       });
     } catch (error) {
-      const message =
-        error.message || 'Render monitoring failed.';
-
-      errors.push({
-        jobId: job.id,
-        error: message
-      });
-
       console.error(
-        `[WorkerScheduler] Render ${job.id}:`,
-        message
+        `Render monitoring failed for ${job.id}:`,
+        error.message
       );
+
+      results.push({
+        jobId: job.id,
+        success: false,
+        error: error.message
+      });
     }
   }
 
-  return {
-    success: errors.length === 0,
-    checked: jobs.length,
-    results,
-    errors
-  };
+  return results;
 }
 
-// ============================================
-// RUN ONE WORKER CYCLE
-// ============================================
+async function runWorkerCycle() {
+  return withLock('global-worker-scheduler', async () => {
+    let queuedJob = null;
+    let videoResults = [];
+    let renderResults = [];
 
-async function runWorkerCycle(options = {}) {
-  const monitorLimit = normalizeLimit(
-    options.monitorLimit
-  );
-
-  const startedAt = new Date().toISOString();
-
-  const lockResult = await withLock(
-    'global-worker-scheduler',
-    async ({ isLockLost }) => {
-      const errors = [];
-
-      let queuedJob = null;
-      let renderChecks = null;
-
-      // ----------------------------------------
-      // 1. Process one queued job
-      // ----------------------------------------
-
-      if (isLockLost()) {
-        return {
-          success: false,
-          skipped: true,
-          reason: 'Scheduler lock was lost.'
-        };
-      }
-
-      try {
-        queuedJob = await processNextJob();
-      } catch (error) {
-        errors.push({
-          stage: 'queue',
-          error: error.message
-        });
-
-        console.error(
-          '[WorkerScheduler] Queue processing:',
-          error.message
-        );
-      }
-
-      // ----------------------------------------
-      // 2. Monitor active renders
-      // ----------------------------------------
-
-      if (isLockLost()) {
-        return {
-          success: false,
-          skipped: true,
-          reason: 'Scheduler lock was lost.',
-          queuedJob,
-          errors
-        };
-      }
-
-      try {
-        renderChecks = await monitorActiveRenders(
-          monitorLimit
-        );
-
-        if (!renderChecks.success) {
-          errors.push(...renderChecks.errors);
-        }
-      } catch (error) {
-        errors.push({
-          stage: 'render-monitor',
-          error: error.message
-        });
-
-        console.error(
-          '[WorkerScheduler] Render monitoring:',
-          error.message
-        );
-      }
-
-      // ----------------------------------------
-      // 3. Return cycle results
-      // ----------------------------------------
-
-      return {
-        success: errors.length === 0,
-        startedAt,
-        completedAt: new Date().toISOString(),
-        queuedJob,
-        renderChecks,
-        errors
-      };
+    try {
+      queuedJob = await processNextJob();
+    } catch (error) {
+      console.error('Queued job processing failed:', error.message);
     }
-  );
 
-  if (!lockResult || !lockResult.acquired) {
+    try {
+      videoResults = await monitorActiveVideos();
+    } catch (error) {
+      console.error('Video monitoring cycle failed:', error.message);
+    }
+
+    try {
+      renderResults = await monitorActiveRenders();
+    } catch (error) {
+      console.error('Render monitoring cycle failed:', error.message);
+    }
+
     return {
       success: true,
-      skipped: true,
-      reason: 'Another scheduler instance owns the lock.',
-      startedAt,
+      queuedJob,
+      videoResults,
+      renderResults,
       completedAt: new Date().toISOString()
     };
-  }
-
-  if (lockResult.lockLost) {
-    return {
-      success: false,
-      skipped: true,
-      reason: 'Scheduler lock was lost.',
-      result: lockResult.result || null
-    };
-  }
-
-  return lockResult.result;
+  });
 }
 
-// ============================================
-// EXPORTS
-// ============================================
-
 module.exports = {
-  getProcessingRenderJobs,
+  parseJob,
+  getActiveJobs,
+  monitorActiveVideos,
   monitorActiveRenders,
   runWorkerCycle
 };
