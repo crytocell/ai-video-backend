@@ -4,6 +4,7 @@
 const { getStore } = require('@netlify/blobs');
 
 const STORE_NAME = 'flow-ai-render-jobs';
+const MAX_UPDATE_ATTEMPTS = 5;
 
 function getJobsStore() {
   const siteID = String(
@@ -44,21 +45,16 @@ function getTaskKey(taskId) {
 async function createJob(taskId, payload) {
   validateTaskId(taskId);
 
-  if (!payload || typeof payload !== 'object') {
+  if (
+    !payload ||
+    typeof payload !== 'object' ||
+    Array.isArray(payload)
+  ) {
     throw new Error('Render payload is required.');
   }
 
   const store = getJobsStore();
   const key = getTaskKey(taskId);
-
-  const existing = await store.get(key, {
-    type: 'json'
-  });
-
-  if (existing) {
-    throw new Error('Render task already exists.');
-  }
-
   const now = new Date().toISOString();
 
   const job = {
@@ -75,7 +71,21 @@ async function createJob(taskId, payload) {
     completedAt: null
   };
 
-  await store.setJSON(key, job);
+  try {
+    await store.setJSON(key, job, {
+      onlyIfNew: true
+    });
+  } catch (error) {
+    const existing = await store.get(key, {
+      type: 'json'
+    }).catch(() => null);
+
+    if (existing) {
+      throw new Error('Render task already exists.');
+    }
+
+    throw error;
+  }
 
   return job;
 }
@@ -94,20 +104,16 @@ async function getJob(taskId) {
 async function updateJob(taskId, updates = {}) {
   validateTaskId(taskId);
 
-  if (!updates || typeof updates !== 'object') {
+  if (
+    !updates ||
+    typeof updates !== 'object' ||
+    Array.isArray(updates)
+  ) {
     throw new Error('Job updates must be an object.');
   }
 
   const store = getJobsStore();
   const key = getTaskKey(taskId);
-
-  const existing = await store.get(key, {
-    type: 'json'
-  });
-
-  if (!existing) {
-    throw new Error('Render job not found.');
-  }
 
   const allowedFields = [
     'status',
@@ -126,24 +132,57 @@ async function updateJob(taskId, updates = {}) {
     }
   }
 
-  const nextJob = {
-    ...existing,
-    ...safeUpdates,
-    taskId,
-    updatedAt: new Date().toISOString()
-  };
+  for (
+    let attempt = 1;
+    attempt <= MAX_UPDATE_ATTEMPTS;
+    attempt += 1
+  ) {
+    const result = await store.getWithMetadata(key, {
+      type: 'json'
+    });
 
-  if (nextJob.status === 'Completed') {
-    nextJob.completedAt = new Date().toISOString();
-    nextJob.progress = 100;
+    if (!result || !result.data) {
+      throw new Error('Render job not found.');
+    }
+
+    if (!result.etag) {
+      throw new Error(
+        'Unable to safely update render job: missing Blob ETag.'
+      );
+    }
+
+    const existing = result.data;
+
+    const nextJob = {
+      ...existing,
+      ...safeUpdates,
+      taskId,
+      updatedAt: new Date().toISOString()
+    };
+
+    if (nextJob.status === 'Completed') {
+      nextJob.completedAt = new Date().toISOString();
+      nextJob.progress = 100;
+    }
+
+    try {
+      await store.setJSON(key, nextJob, {
+        onlyIfMatch: result.etag
+      });
+
+      return nextJob;
+    } catch (error) {
+      if (attempt === MAX_UPDATE_ATTEMPTS) {
+        throw new Error(
+          'Render job changed repeatedly. Please retry the update.'
+        );
+      }
+    }
   }
 
-  await store.setJSON(key, nextJob);
-
-  return nextJob;
+  throw new Error('Unable to update render job.');
 }
 
-// Find jobs that need recovery after a worker restart.
 async function getRecoverableJobs() {
   const store = getJobsStore();
 
@@ -170,7 +209,11 @@ async function getRecoverableJobs() {
       type: 'json'
     });
 
-    if (!job || !job.taskId || !job.payload) {
+    if (
+      !job ||
+      !job.taskId ||
+      !job.payload
+    ) {
       continue;
     }
 
