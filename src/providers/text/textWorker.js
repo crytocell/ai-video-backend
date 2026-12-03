@@ -1,145 +1,273 @@
 
 'use strict';
 
-const DEFAULT_TIMEOUT_MS = 120000;
+const env = require('../../config/env');
+
+const DEFAULT_TIMEOUT = 120000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_TEXT_LENGTH = 50000;
 
-function getTextWorkerConfig() {
-  const endpoint = process.env.TEXT_WORKER_URL;
+// ============================================
+// WORKER CONFIGURATION
+// ============================================
 
-  if (!endpoint) {
-    const error = new Error('Text generation worker is not configured.');
-    error.statusCode = 503;
-    throw error;
+function getWorkerUrl() {
+  const configuredUrl = String(
+    env.TEXT_WORKER_URL || ''
+  ).trim();
+
+  if (!configuredUrl) {
+    throw new Error(
+      'Text generation worker is not configured.'
+    );
   }
 
-  let url;
+  let parsedUrl;
 
   try {
-    url = new URL(endpoint);
+    parsedUrl = new URL(configuredUrl);
   } catch {
-    const error = new Error('TEXT_WORKER_URL is invalid.');
-    error.statusCode = 500;
-    throw error;
+    throw new Error(
+      'Text worker URL is invalid.'
+    );
   }
+
+  const isLocalhost = [
+    'localhost',
+    '127.0.0.1',
+    '::1'
+  ].includes(parsedUrl.hostname);
 
   if (
-    url.protocol !== 'https:' &&
-    !(url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))
+    parsedUrl.protocol !== 'https:' &&
+    !(isLocalhost && parsedUrl.protocol === 'http:')
   ) {
-    const error = new Error('Text worker must use HTTPS.');
-    error.statusCode = 500;
-    throw error;
+    throw new Error(
+      'Text worker must use HTTPS. HTTP is only allowed for localhost.'
+    );
   }
 
-  return {
-    url: url.toString(),
-    secret: process.env.WORKER_SECRET || '',
-    timeout: Number(process.env.TEXT_WORKER_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS
-  };
+  return parsedUrl.toString();
 }
+
+function getTimeout() {
+  const configured = Number(
+    env.TEXT_WORKER_TIMEOUT_MS
+  );
+
+  return Number.isFinite(configured) && configured > 0
+    ? configured
+    : DEFAULT_TIMEOUT;
+}
+
+// ============================================
+// RESPONSE HELPERS
+// ============================================
+
+async function readJsonResponse(response) {
+  const contentLength = Number(
+    response.headers.get('content-length')
+  );
+
+  if (
+    Number.isFinite(contentLength) &&
+    contentLength > MAX_RESPONSE_BYTES
+  ) {
+    throw new Error(
+      'Text worker response is too large.'
+    );
+  }
+
+  const responseText = await response.text();
+
+  if (
+    Buffer.byteLength(responseText, 'utf8') >
+    MAX_RESPONSE_BYTES
+  ) {
+    throw new Error(
+      'Text worker response is too large.'
+    );
+  }
+
+  try {
+    return JSON.parse(responseText);
+  } catch {
+    throw new Error(
+      'Text worker returned invalid JSON.'
+    );
+  }
+}
+
+function extractText(data) {
+  const output =
+    data?.text ??
+    data?.output ??
+    data?.content;
+
+  if (typeof output !== 'string') {
+    throw new Error(
+      'Text worker did not return a text response.'
+    );
+  }
+
+  const text = output.trim();
+
+  if (!text) {
+    throw new Error(
+      'Text worker returned an empty response.'
+    );
+  }
+
+  if (text.length > MAX_TEXT_LENGTH) {
+    throw new Error(
+      'Text worker response exceeds the allowed length.'
+    );
+  }
+
+  return text;
+}
+
+// ============================================
+// GENERATE TEXT
+// ============================================
 
 async function generateText({
   system,
   prompt,
   responseFormat = 'json',
   signal
-}) {
-  if (!system || !prompt) {
-    throw new Error('A system instruction and prompt are required.');
+} = {}) {
+  if (
+    typeof prompt !== 'string' ||
+    !prompt.trim()
+  ) {
+    throw new Error(
+      'A valid prompt is required.'
+    );
   }
 
-  const config = getTextWorkerConfig();
+  if (prompt.length > MAX_TEXT_LENGTH) {
+    throw new Error(
+      'Prompt exceeds the maximum allowed length.'
+    );
+  }
+
+  if (
+    system !== undefined &&
+    (
+      typeof system !== 'string' ||
+      system.length > MAX_TEXT_LENGTH
+    )
+  ) {
+    throw new Error(
+      'Invalid system instruction.'
+    );
+  }
+
+  if (
+    !['json', 'text'].includes(responseFormat)
+  ) {
+    throw new Error(
+      'Response format must be json or text.'
+    );
+  }
+
+  const workerUrl = getWorkerUrl();
   const controller = new AbortController();
 
-  const timeout = setTimeout(() => {
-    controller.abort(new Error('Text generation timed out.'));
-  }, config.timeout);
+  const timeout = setTimeout(
+    () => controller.abort(),
+    getTimeout()
+  );
 
-  const abortFromParent = () => controller.abort(signal.reason);
+  const abortFromParent = () => {
+    controller.abort();
+  };
 
-  if (signal) {
-    if (signal.aborted) {
-      controller.abort(signal.reason);
-    } else {
-      signal.addEventListener('abort', abortFromParent, { once: true });
-    }
+  if (signal?.aborted) {
+    clearTimeout(timeout);
+    throw new Error(
+      'Text generation request was cancelled.'
+    );
   }
+
+  signal?.addEventListener(
+    'abort',
+    abortFromParent,
+    { once: true }
+  );
 
   try {
     const headers = {
       'Content-Type': 'application/json',
-      Accept: 'application/json'
+      'Accept': 'application/json'
     };
 
-    if (config.secret) {
-      headers['x-worker-secret'] = config.secret;
+    if (env.WORKER_SECRET) {
+      headers['x-worker-secret'] = env.WORKER_SECRET;
     }
 
-    const response = await fetch(config.url, {
+    const response = await fetch(workerUrl, {
       method: 'POST',
       headers,
-      signal: controller.signal,
       body: JSON.stringify({
-        system,
-        prompt,
+        system: system || '',
+        prompt: prompt.trim(),
         responseFormat
-      })
+      }),
+      signal: controller.signal
     });
 
-    const raw = await response.text();
-
-    if (Buffer.byteLength(raw, 'utf8') > MAX_RESPONSE_BYTES) {
-      throw new Error('Text worker response is too large.');
-    }
-
-    let data;
-
-    try {
-      data = JSON.parse(raw);
-    } catch {
-      throw new Error('Text worker returned invalid JSON.');
-    }
+    const data = await readJsonResponse(response);
 
     if (!response.ok) {
-      const error = new Error(
-        data.message || `Text worker request failed (${response.status}).`
+      throw new Error(
+        data.message ||
+        data.error ||
+        `Text worker returned HTTP ${response.status}.`
       );
-      error.statusCode = response.status >= 500 ? 503 : 502;
-      throw error;
     }
 
     if (data.success === false) {
-      throw new Error(data.message || 'Text generation failed.');
+      throw new Error(
+        data.message ||
+        data.error ||
+        'Text generation failed.'
+      );
     }
 
-    const text =
-      typeof data.text === 'string' ? data.text :
-      typeof data.output === 'string' ? data.output :
-      typeof data.content === 'string' ? data.content :
-      null;
+    return {
+      text: extractText(data)
+    };
 
-    if (!text || !text.trim()) {
-      throw new Error('Text worker did not return generated text.');
-    }
-
-    return { text: text.trim() };
   } catch (error) {
     if (error.name === 'AbortError') {
-      const timeoutError = new Error('Text generation timed out.');
-      timeoutError.statusCode = 504;
-      throw timeoutError;
+      if (signal?.aborted) {
+        throw new Error(
+          'Text generation request was cancelled.'
+        );
+      }
+
+      throw new Error(
+        'Text generation worker timed out.'
+      );
     }
 
     throw error;
+
   } finally {
     clearTimeout(timeout);
 
-    if (signal) {
-      signal.removeEventListener('abort', abortFromParent);
-    }
+    signal?.removeEventListener(
+      'abort',
+      abortFromParent
+    );
   }
 }
+
+// ============================================
+// EXPORTS
+// ============================================
 
 module.exports = {
   generateText
