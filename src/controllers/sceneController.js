@@ -9,6 +9,8 @@ const PROJECTS_TABLE = 'PROJECTS';
 const MAX_DESCRIPTION_LENGTH = 2000;
 const MAX_PROMPT_LENGTH = 5000;
 const MAX_SCENE_DURATION = 8.5;
+const MAX_VIDEO_DURATION = 30;
+const MAX_SCENES = 10;
 
 // ============================================
 // HELPERS
@@ -79,6 +81,25 @@ async function findOwnedScene(sceneId, userId) {
   return scene;
 }
 
+async function getProjectScenesRecords(projectId, userId) {
+  const formula =
+    `AND({UserId}='${escapeFormulaString(userId)}',` +
+    `{ProjectId}='${escapeFormulaString(projectId)}')`;
+
+  return getTable(SCENES_TABLE)
+    .select({
+      filterByFormula: formula,
+      sort: [
+        {
+          field: 'SceneNumber',
+          direction: 'asc'
+        }
+      ],
+      pageSize: 100
+    })
+    .all();
+}
+
 // ============================================
 // CREATE SCENE
 // POST /api/scenes
@@ -105,23 +126,25 @@ async function createScene(req, res) {
 
     if (
       typeof description !== 'string' ||
+      !description.trim() ||
       description.length > MAX_DESCRIPTION_LENGTH
     ) {
       return sendError(
         res,
         400,
-        'Description must not exceed 2000 characters.'
+        'Description is required and must not exceed 2000 characters.'
       );
     }
 
     if (
       typeof prompt !== 'string' ||
+      !prompt.trim() ||
       prompt.length > MAX_PROMPT_LENGTH
     ) {
       return sendError(
         res,
         400,
-        'Prompt must not exceed 5000 characters.'
+        'Prompt is required and must not exceed 5000 characters.'
       );
     }
 
@@ -145,15 +168,33 @@ async function createScene(req, res) {
       return sendError(res, 404, 'Project not found.');
     }
 
-    const existingScenes = await getTable(SCENES_TABLE)
-      .select({
-        filterByFormula:
-          `AND({UserId}='${escapeFormulaString(userId)}',` +
-          `{ProjectId}='${escapeFormulaString(projectId)}')`,
-        fields: ['SceneNumber'],
-        pageSize: 100
-      })
-      .all();
+    const existingScenes = await getProjectScenesRecords(
+      projectId,
+      userId
+    );
+
+    if (existingScenes.length >= MAX_SCENES) {
+      return sendError(
+        res,
+        400,
+        `A project cannot contain more than ${MAX_SCENES} scenes.`
+      );
+    }
+
+    const existingDuration = existingScenes.reduce(
+      (total, scene) => (
+        total + (Number(scene.fields.Duration) || 0)
+      ),
+      0
+    );
+
+    if (existingDuration + sceneDuration > MAX_VIDEO_DURATION) {
+      return sendError(
+        res,
+        400,
+        `The complete video cannot exceed ${MAX_VIDEO_DURATION} seconds.`
+      );
+    }
 
     const highestNumber = existingScenes.reduce(
       (highest, scene) => Math.max(
@@ -218,22 +259,10 @@ async function getProjectScenes(req, res) {
       return sendError(res, 404, 'Project not found.');
     }
 
-    const formula =
-      `AND({UserId}='${escapeFormulaString(userId)}',` +
-      `{ProjectId}='${escapeFormulaString(projectId)}')`;
-
-    const records = await getTable(SCENES_TABLE)
-      .select({
-        filterByFormula: formula,
-        sort: [
-          {
-            field: 'SceneNumber',
-            direction: 'asc'
-          }
-        ],
-        pageSize: 100
-      })
-      .all();
+    const records = await getProjectScenesRecords(
+      projectId,
+      userId
+    );
 
     return res.status(200).json({
       success: true,
@@ -327,12 +356,13 @@ async function updateScene(req, res) {
     if (description !== undefined) {
       if (
         typeof description !== 'string' ||
+        !description.trim() ||
         description.length > MAX_DESCRIPTION_LENGTH
       ) {
         return sendError(
           res,
           400,
-          'Description must not exceed 2000 characters.'
+          'Description is required and must not exceed 2000 characters.'
         );
       }
 
@@ -342,12 +372,13 @@ async function updateScene(req, res) {
     if (prompt !== undefined) {
       if (
         typeof prompt !== 'string' ||
+        !prompt.trim() ||
         prompt.length > MAX_PROMPT_LENGTH
       ) {
         return sendError(
           res,
           400,
-          'Prompt must not exceed 5000 characters.'
+          'Prompt is required and must not exceed 5000 characters.'
         );
       }
 
@@ -366,6 +397,30 @@ async function updateScene(req, res) {
           res,
           400,
           `Scene duration must be greater than 0 and no more than ${MAX_SCENE_DURATION} seconds.`
+        );
+      }
+
+      const projectScenes = await getProjectScenesRecords(
+        scene.fields.ProjectId,
+        userId
+      );
+
+      const otherScenesDuration = projectScenes.reduce(
+        (total, record) => {
+          if (record.id === scene.id) {
+            return total;
+          }
+
+          return total + (Number(record.fields.Duration) || 0);
+        },
+        0
+      );
+
+      if (otherScenesDuration + sceneDuration > MAX_VIDEO_DURATION) {
+        return sendError(
+          res,
+          400,
+          `The complete video cannot exceed ${MAX_VIDEO_DURATION} seconds.`
         );
       }
 
