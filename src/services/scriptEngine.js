@@ -5,7 +5,7 @@ const { generateText } = require('../providers/text/textWorker');
 
 const MAX_TOTAL_DURATION = 30;
 const MAX_SCENE_DURATION = 8.5;
-const MAX_SCENES = 20;
+const MAX_SCENES = 10;
 const MAX_IDEA_LENGTH = 5000;
 
 const SYSTEM_PROMPT = `
@@ -23,7 +23,9 @@ Rules:
 7. Keep the total video duration at or below 30 seconds.
 8. Return valid JSON only.
 9. Do not include Markdown code fences.
-10. Do not exceed the requested scene count.
+10. Follow the exact requested scene count.
+11. The combined scene durations must not exceed the requested target duration.
+12. Distribute the requested duration across all scenes as evenly as practical.
 
 Return this structure:
 {
@@ -269,6 +271,14 @@ async function generateScript({
   }
 
   if (
+    duration < count
+  ) {
+    throw new Error(
+      'Target duration must allow at least 1 second for every requested scene.'
+    );
+  }
+
+  if (
     !Array.isArray(characters) ||
     characters.length > 8
   ) {
@@ -317,11 +327,15 @@ ${JSON.stringify(characterDescriptions)}
 ADDITIONAL INSTRUCTIONS:
 ${String(additionalInstructions).slice(0, 2000)}
 
-Create exactly ${count} scenes when possible.
+Create exactly ${count} scenes.
 
-Distribute the duration across the scenes.
-Every scene must be no longer than ${MAX_SCENE_DURATION} seconds.
-The combined duration must not exceed ${duration} seconds.
+Duration requirements:
+- Each scene must last at least 1 second.
+- Each scene must not exceed ${MAX_SCENE_DURATION} seconds.
+- The combined duration must not exceed ${duration} seconds.
+- Distribute the available duration across the scenes.
+- Do not add extra scenes.
+- Make sure the sum of all scene durations matches the totalDuration field.
 
 Return the required JSON screenplay structure.
 `;
