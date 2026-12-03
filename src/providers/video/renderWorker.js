@@ -1,40 +1,26 @@
 
 'use strict';
 
-const DEFAULT_TIMEOUT_MS = 30000;
-const DOWNLOAD_TIMEOUT_MS = 300000;
-const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
+const env = require('../../config/env');
 
-function getWorkerConfig() {
-  const rawUrl = process.env.RENDER_WORKER_URL;
+const DEFAULT_TIMEOUT = 30000;
+const MAX_VIDEO_SIZE = 100 * 1024 * 1024;
 
-  if (!rawUrl) {
+// ============================================
+// CONFIGURATION
+// ============================================
+
+function getBaseUrl() {
+  const url = String(env.RENDER_WORKER_URL || '').trim();
+
+  if (!url) {
     throw new Error('RENDER_WORKER_URL is not configured.');
   }
 
-  let url;
-
-  try {
-    url = new URL(rawUrl);
-  } catch {
-    throw new Error('RENDER_WORKER_URL is invalid.');
-  }
-
-  const isLocal =
-    url.hostname === 'localhost' ||
-    url.hostname === '127.0.0.1';
-
-  if (url.protocol !== 'https:' && !isLocal) {
-    throw new Error('Render worker must use HTTPS.');
-  }
-
-  return {
-    baseUrl: rawUrl.replace(/\/+$/, ''),
-    secret: process.env.WORKER_SECRET || ''
-  };
+  return url.replace(/\/+$/, '');
 }
 
-function createHeaders(secret, json = false) {
+function getHeaders(json = true) {
   const headers = {};
 
   if (json) {
@@ -42,238 +28,229 @@ function createHeaders(secret, json = false) {
     headers.Accept = 'application/json';
   }
 
-  if (secret) {
-    headers['X-Worker-Secret'] = secret;
+  if (env.WORKER_SECRET) {
+    headers['X-Worker-Secret'] = env.WORKER_SECRET;
   }
 
   return headers;
 }
 
-async function request(url, options = {}, timeoutMs = DEFAULT_TIMEOUT_MS) {
-  const controller = new AbortController();
+function getTimeout() {
+  const timeout = Number(env.RENDER_TIMEOUT_MS);
 
-  const timeout = setTimeout(() => {
-    controller.abort();
-  }, timeoutMs);
+  return Number.isFinite(timeout) && timeout > 0
+    ? timeout
+    : DEFAULT_TIMEOUT;
+}
+
+// ============================================
+// RESPONSE HELPERS
+// ============================================
+
+async function readJson(response) {
+  const text = await response.text();
+
+  let data;
 
   try {
-    const response = await fetch(url, {
-      ...options,
-      signal: controller.signal
-    });
-
-    return response;
-  } catch (error) {
-    if (error.name === 'AbortError') {
-      throw new Error('Render worker request timed out.');
-    }
-
-    throw new Error(
-      `Could not reach render worker: ${error.message}`
-    );
-  } finally {
-    clearTimeout(timeout);
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    throw new Error('Render worker returned invalid JSON.');
   }
+
+  if (!response.ok) {
+    throw new Error(
+      data.message ||
+      data.error ||
+      `Render worker request failed (${response.status}).`
+    );
+  }
+
+  return data;
+}
+
+function normalizeTask(data) {
+  const taskId =
+    data.taskId ||
+    data.id ||
+    data.jobId ||
+    data.renderId;
+
+  if (!taskId) {
+    throw new Error(
+      'Render worker response did not include a task ID.'
+    );
+  }
+
+  return {
+    success: true,
+    pending: true,
+    taskId: String(taskId),
+    providerTaskId: String(taskId),
+    status: data.status || 'queued',
+    progress: Number(data.progress) || 0,
+    provider: data.provider || 'render-worker',
+    output: data.output || null
+  };
 }
 
 // ============================================
 // SUBMIT RENDER
-// POST /renders
 // ============================================
 
-async function submitRender(specification) {
-  if (!specification || typeof specification !== 'object') {
-    throw new Error('A render specification is required.');
+async function submitRender(payload) {
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('Render payload is required.');
   }
 
-  const config = getWorkerConfig();
-
-  const response = await request(
-    `${config.baseUrl}/renders`,
+  const response = await fetch(
+    `${getBaseUrl()}/renders`,
     {
       method: 'POST',
-      headers: createHeaders(config.secret, true),
-      body: JSON.stringify(specification)
+      headers: getHeaders(),
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(getTimeout())
     }
   );
 
-  if (!response.ok) {
-    const message = await response.text();
+  const data = await readJson(response);
 
-    throw new Error(
-      `Render submission failed (${response.status}): ${message.slice(0, 500)}`
-    );
-  }
+  return normalizeTask(data);
+}
 
-  const data = await response.json();
-
-  if (!data.taskId) {
-    throw new Error(
-      'Render worker did not return a task ID.'
-    );
-  }
-
-  return {
-    taskId: String(data.taskId),
-    status: data.status || 'Queued'
-  };
+// Compatibility alias for services using createRenderJob.
+async function createRenderJob(payload) {
+  return submitRender(payload);
 }
 
 // ============================================
-// GET RENDER STATUS
-// GET /renders/:id
+// CHECK RENDER STATUS
 // ============================================
 
 async function getRenderStatus(taskId) {
   if (!taskId) {
-    throw new Error('A render task ID is required.');
+    throw new Error('Render task ID is required.');
   }
 
-  const config = getWorkerConfig();
-
-  const id = encodeURIComponent(String(taskId));
-
-  const response = await request(
-    `${config.baseUrl}/renders/${id}`,
+  const response = await fetch(
+    `${getBaseUrl()}/renders/${encodeURIComponent(taskId)}`,
     {
       method: 'GET',
-      headers: createHeaders(config.secret, false)
+      headers: getHeaders(false),
+      signal: AbortSignal.timeout(getTimeout())
     }
   );
 
-  if (!response.ok) {
-    const message = await response.text();
+  const data = await readJson(response);
 
+  return {
+    success: data.success !== false,
+    taskId: String(taskId),
+    status: data.status || data.state || 'unknown',
+    progress: Number(data.progress) || 0,
+    error: data.error || data.message || null,
+    videoUrl:
+      data.videoUrl ||
+      data.outputUrl ||
+      data.downloadUrl ||
+      data.result?.videoUrl ||
+      data.result?.url ||
+      null,
+    output: data.output || data.result || null
+  };
+}
+
+// ============================================
+// DOWNLOAD COMPLETED VIDEO
+// ============================================
+
+async function downloadRenderOutput(
+  downloadUrl,
+  options = {}
+) {
+  if (!downloadUrl || typeof downloadUrl !== 'string') {
+    throw new Error('A valid video download URL is required.');
+  }
+
+  let parsedUrl;
+
+  try {
+    parsedUrl = new URL(downloadUrl);
+  } catch {
+    throw new Error('Invalid video download URL.');
+  }
+
+  if (parsedUrl.protocol !== 'https:') {
+    throw new Error('Video download URL must use HTTPS.');
+  }
+
+  const maxBytes = Math.min(
+    Number(options.maxBytes) || MAX_VIDEO_SIZE,
+    MAX_VIDEO_SIZE
+  );
+
+  const response = await fetch(downloadUrl, {
+    method: 'GET',
+    headers: {
+      Accept: 'video/mp4,video/webm,video/quicktime,*/*'
+    },
+    signal: AbortSignal.timeout(
+      Number(options.timeout) || getTimeout()
+    )
+  });
+
+  if (!response.ok) {
     throw new Error(
-      `Render status request failed (${response.status}): ${message.slice(0, 500)}`
+      `Video download failed (${response.status}).`
     );
   }
 
-  const data = await response.json();
+  const contentLength = Number(
+    response.headers.get('content-length')
+  );
+
+  if (
+    Number.isFinite(contentLength) &&
+    contentLength > maxBytes
+  ) {
+    throw new Error('Rendered video exceeds the size limit.');
+  }
+
+  const arrayBuffer = await response.arrayBuffer();
+  const buffer = Buffer.from(arrayBuffer);
+
+  if (!buffer.length) {
+    throw new Error('Downloaded video is empty.');
+  }
+
+  if (buffer.length > maxBytes) {
+    throw new Error('Rendered video exceeds the size limit.');
+  }
+
+  const contentType =
+    response.headers.get('content-type') || 'video/mp4';
+
+  if (!contentType.startsWith('video/')) {
+    throw new Error(
+      'Render worker returned a file that is not a video.'
+    );
+  }
 
   return {
     success: true,
-    taskId: String(data.taskId || taskId),
-    status: data.status || 'Processing',
-    progress: Number(data.progress) || 0,
-    storageKey: data.storageKey || null,
-    error: data.error || null
-  };
-}
-
-// ============================================
-// DOWNLOAD COMPLETED RENDER
-// GET /renders/:id/download
-//
-// The render worker must return the actual
-// MP4 bytes, not JSON containing a URL.
-// ============================================
-
-async function downloadRenderOutput(taskId) {
-  if (!taskId) {
-    throw new Error('A render task ID is required.');
-  }
-
-  const config = getWorkerConfig();
-
-  const id = encodeURIComponent(String(taskId));
-
-  const response = await request(
-    `${config.baseUrl}/renders/${id}/download`,
-    {
-      method: 'GET',
-      headers: {
-        ...createHeaders(config.secret, false),
-        Accept: 'video/mp4'
-      }
-    },
-    DOWNLOAD_TIMEOUT_MS
-  );
-
-  if (!response.ok) {
-    const message = await response.text();
-
-    throw new Error(
-      `Render download failed (${response.status}): ${message.slice(0, 500)}`
-    );
-  }
-
-  const contentType = (
-    response.headers.get('content-type') || ''
-  ).split(';')[0].trim().toLowerCase();
-
-  if (
-    contentType !== 'video/mp4' &&
-    contentType !== 'application/octet-stream'
-  ) {
-    throw new Error(
-      `Render worker returned an unsupported content type: ${contentType || 'unknown'}.`
-    );
-  }
-
-  const declaredLength = Number(
-    response.headers.get('content-length') || 0
-  );
-
-  if (declaredLength > MAX_VIDEO_BYTES) {
-    throw new Error('Rendered video exceeds the 100 MB size limit.');
-  }
-
-  if (!response.body) {
-    throw new Error('Render worker returned an empty response.');
-  }
-
-  const reader = response.body.getReader();
-  const chunks = [];
-  let totalBytes = 0;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-
-      if (done) break;
-
-      totalBytes += value.byteLength;
-
-      if (totalBytes > MAX_VIDEO_BYTES) {
-        await reader.cancel();
-        throw new Error(
-          'Rendered video exceeds the 100 MB size limit.'
-        );
-      }
-
-      chunks.push(Buffer.from(value));
-    }
-  } finally {
-    reader.releaseLock();
-  }
-
-  if (!totalBytes) {
-    throw new Error('Render worker returned an empty video.');
-  }
-
-  const buffer = Buffer.concat(chunks);
-
-  // Basic MP4 container signature validation.
-  if (
-    buffer.length < 12 ||
-    buffer.toString('ascii', 4, 8) !== 'ftyp'
-  ) {
-    throw new Error(
-      'Downloaded file does not appear to be a valid MP4.'
-    );
-  }
-
-  return {
     buffer,
-    contentType: 'video/mp4',
-    size: buffer.length,
-    taskId: String(taskId)
+    contentType,
+    size: buffer.length
   };
 }
+
+// ============================================
+// EXPORTS
+// ============================================
 
 module.exports = {
   submitRender,
+  createRenderJob,
   getRenderStatus,
   downloadRenderOutput
 };
