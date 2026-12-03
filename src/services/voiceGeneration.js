@@ -9,6 +9,10 @@ const MAX_DIALOGUE_LINES = 100;
 const ALLOWED_ACCENTS = ['American', 'British'];
 const ALLOWED_LANGUAGES = ['English'];
 
+// ============================================
+// TEXT VALIDATION
+// ============================================
+
 function cleanText(value, field, maxLength = MAX_TEXT_LENGTH) {
   if (typeof value !== 'string' || !value.trim()) {
     throw new Error(`${field} is required.`);
@@ -23,8 +27,14 @@ function cleanText(value, field, maxLength = MAX_TEXT_LENGTH) {
   return result;
 }
 
+// ============================================
+// VOICE NORMALIZATION
+// ============================================
+
 function normalizeAccent(value) {
-  const accent = String(value || 'American').trim().toLowerCase();
+  const accent = String(value || 'American')
+    .trim()
+    .toLowerCase();
 
   const match = ALLOWED_ACCENTS.find(
     item => item.toLowerCase() === accent
@@ -40,10 +50,14 @@ function normalizeAccent(value) {
 }
 
 function normalizeLanguage(value) {
-  const language = String(value || 'English').trim().toLowerCase();
+  const language = String(value || 'English')
+    .trim()
+    .toLowerCase();
 
   if (language !== 'english' && language !== 'en') {
-    throw new Error('Only English voice generation is currently supported.');
+    throw new Error(
+      'Only English voice generation is currently supported.'
+    );
   }
 
   return 'English';
@@ -66,26 +80,44 @@ function normalizeVoiceSettings(settings = {}) {
     throw new Error('Voice volume must be between 0 and 1.');
   }
 
-  return { speed, pitch, volume };
+  return {
+    speed,
+    pitch,
+    volume
+  };
 }
+
+// ============================================
+// NORMALIZE REQUEST
+// ============================================
 
 function normalizeVoiceRequest(input = {}) {
   const text = cleanText(input.text, 'Speech text');
 
   return {
     text,
+
     language: normalizeLanguage(input.language),
+
     accent: normalizeAccent(input.accent),
+
     voiceModel: cleanText(
       input.voiceModel || 'default',
       'Voice model',
       150
     ),
+
     settings: normalizeVoiceSettings(input.settings),
+
     characterId: input.characterId || null,
+
     outputFormat: 'wav'
   };
 }
+
+// ============================================
+// PROVIDER
+// ============================================
 
 function getVoiceProvider(providerName) {
   switch (String(providerName || 'piper').toLowerCase()) {
@@ -99,9 +131,16 @@ function getVoiceProvider(providerName) {
   }
 }
 
+// ============================================
+// GENERATE SPEECH
+// ============================================
+
 async function generateSpeech(input, options = {}) {
   const request = normalizeVoiceRequest(input);
-  const provider = getVoiceProvider(options.provider || 'piper');
+
+  const provider = getVoiceProvider(
+    options.provider || 'piper'
+  );
 
   if (typeof provider.generateSpeech !== 'function') {
     throw new Error(
@@ -111,26 +150,56 @@ async function generateSpeech(input, options = {}) {
 
   const result = await provider.generateSpeech(request);
 
-  if (!result || !result.audio) {
-    throw new Error('The voice provider did not return audio.');
+  if (!result || !Buffer.isBuffer(result.buffer)) {
+    throw new Error(
+      'The voice provider did not return a valid audio Buffer.'
+    );
   }
+
+  const audioBuffer = result.buffer;
 
   return {
     success: true,
+
     provider: provider.name || 'piper',
+
     characterId: request.characterId,
+
     accent: request.accent,
+
     language: request.language,
-    audio: result.audio,
+
+    // Both properties reference the same audio Buffer.
+    // buffer is used by voiceJobProcessor.js.
+    // audio preserves compatibility with existing callers.
+    buffer: audioBuffer,
+    audio: audioBuffer,
+
     contentType: result.contentType || 'audio/wav',
+
+    format: result.format || 'wav',
+
     duration: result.duration || null,
+
+    voiceId: result.voiceId || request.voiceModel || null,
+
     generatedAt: new Date().toISOString()
   };
 }
 
-async function generateDialogue(dialogue, characterBible, options = {}) {
+// ============================================
+// GENERATE CHARACTER DIALOGUE
+// ============================================
+
+async function generateDialogue(
+  dialogue,
+  characterBible,
+  options = {}
+) {
   if (!Array.isArray(dialogue) || !dialogue.length) {
-    throw new Error('Dialogue must contain at least one line.');
+    throw new Error(
+      'Dialogue must contain at least one line.'
+    );
   }
 
   if (dialogue.length > MAX_DIALOGUE_LINES) {
@@ -139,8 +208,13 @@ async function generateDialogue(dialogue, characterBible, options = {}) {
     );
   }
 
-  if (!characterBible || !Array.isArray(characterBible.characters)) {
-    throw new Error('A valid character bible is required.');
+  if (
+    !characterBible ||
+    !Array.isArray(characterBible.characters)
+  ) {
+    throw new Error(
+      'A valid character bible is required.'
+    );
   }
 
   const results = [];
@@ -153,11 +227,14 @@ async function generateDialogue(dialogue, characterBible, options = {}) {
     );
 
     const character = characterBible.characters.find(item =>
-      String(item.name || '').toLowerCase() === characterName.toLowerCase()
+      String(item.name || '').toLowerCase() ===
+      characterName.toLowerCase()
     );
 
     if (!character) {
-      throw new Error(`Character "${characterName}" was not found.`);
+      throw new Error(
+        `Character "${characterName}" was not found.`
+      );
     }
 
     const text = cleanText(
@@ -169,19 +246,32 @@ async function generateDialogue(dialogue, characterBible, options = {}) {
 
     const result = await generateSpeech({
       text,
+
       characterId: character.id,
+
       language: voice.language || 'English',
+
       accent: voice.accent || 'American',
-      voiceModel: voice.voiceModel || options.voiceModel || 'default',
+
+      voiceModel:
+        voice.voiceModel ||
+        options.voiceModel ||
+        'default',
+
       settings: voice.settings || {}
     }, options);
 
     results.push({
       lineNumber: index + 1,
+
       characterId: character.id || null,
+
       character: character.name,
+
       text,
+
       delivery: line.delivery || '',
+
       ...result
     });
   }
@@ -193,9 +283,14 @@ async function generateDialogue(dialogue, characterBible, options = {}) {
   };
 }
 
+// ============================================
+// EXPORTS
+// ============================================
+
 module.exports = {
   normalizeVoiceRequest,
   normalizeVoiceSettings,
   generateSpeech,
-  generateDialogue
+  generateDialogue,
+  getVoiceProvider
 };
