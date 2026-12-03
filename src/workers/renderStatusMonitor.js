@@ -14,7 +14,6 @@ const {
 } = require('../services/workerLock');
 
 const MAX_VIDEO_SIZE = 100 * 1024 * 1024;
-const POLL_TIMEOUT = 15000;
 
 // ============================================
 // HELPERS
@@ -56,54 +55,45 @@ function isPending(status) {
   ].includes(normalizeStatus(status));
 }
 
+function isLockLost(checkLock) {
+  return typeof checkLock === 'function' && checkLock();
+}
+
 function getTaskId(job) {
+  return job.providerTaskId || null;
+}
+
+function getDownloadUrl(result) {
   return (
-    job.providerTaskId ||
-    job.ProviderTaskId ||
+    result.videoUrl ||
+    result.outputUrl ||
+    result.downloadUrl ||
+    result.output?.videoUrl ||
+    result.output?.url ||
     null
   );
 }
 
-function getFileExtension(contentType) {
-  const type = String(contentType || '').toLowerCase();
-
-  if (type.includes('webm')) return 'webm';
-  if (type.includes('quicktime')) return 'mov';
-
-  return 'mp4';
-}
-
 // ============================================
-// PROVIDER STATUS
+// FETCH PROVIDER STATUS
 // ============================================
 
 async function fetchProviderStatus(job) {
   const taskId = getTaskId(job);
 
   if (!taskId) {
-    throw new Error(
-      'Render job has no provider task ID.'
-    );
+    throw new Error('Render job has no provider task ID.');
   }
 
-  return getRenderStatus(taskId, {
-    provider: job.provider
-  });
+  return getRenderStatus(taskId);
 }
 
 // ============================================
-// SAVE COMPLETED OUTPUT
+// SAVE COMPLETED VIDEO
 // ============================================
 
 async function saveCompletedRender(job, statusResult) {
-  const taskId = getTaskId(job);
-
-  const downloadUrl =
-    statusResult.videoUrl ||
-    statusResult.outputUrl ||
-    statusResult.downloadUrl ||
-    statusResult.result?.videoUrl ||
-    statusResult.result?.url;
+  const downloadUrl = getDownloadUrl(statusResult);
 
   if (!downloadUrl) {
     throw new Error(
@@ -118,59 +108,67 @@ async function saveCompletedRender(job, statusResult) {
     }
   );
 
-  if (!downloaded?.buffer || !Buffer.isBuffer(downloaded.buffer)) {
-    throw new Error(
-      'Render provider returned invalid video data.'
-    );
+  if (
+    !downloaded ||
+    !Buffer.isBuffer(downloaded.buffer)
+  ) {
+    throw new Error('Render provider returned invalid video data.');
   }
 
-  if (downloaded.buffer.length > MAX_VIDEO_SIZE) {
-    throw new Error(
-      'Rendered video exceeds the maximum file size.'
-    );
+  if (
+    downloaded.buffer.length === 0 ||
+    downloaded.buffer.length > MAX_VIDEO_SIZE
+  ) {
+    throw new Error('Rendered video has an invalid file size.');
   }
 
   const contentType =
     downloaded.contentType || 'video/mp4';
 
-  const extension = getFileExtension(contentType);
+  if (!contentType.startsWith('video/')) {
+    throw new Error('Downloaded file is not a video.');
+  }
 
+  // Save using the actual mediaService interface.
   const saved = await mediaService.saveMedia({
     userId: job.userId,
     projectId: job.projectId,
     category: 'videos',
-    fileName: `render-${job.id}.${extension}`,
+    fileName: `render-${job.id}.mp4`,
     contentType,
     buffer: downloaded.buffer
   });
 
-  if (!saved?.success || !saved.key) {
-    throw new Error(
-      'Unable to save completed video.'
-    );
+  if (!saved || !saved.success || !saved.key) {
+    throw new Error('Unable to save completed video.');
   }
 
-  // Save the asset before completing the job.
-  await jobQueue.updateJob(job.id, {
+  // Use the actual key returned by storage.
+  const updatedJob = await jobQueue.updateJob(job.id, {
     status: 'Completed',
     progress: 100,
     storageKey: saved.key,
-    videoUrl: null,
     output: {
-      taskId,
       storageKey: saved.key,
       contentType,
-      fileSize: saved.size || downloaded.buffer.length
+      fileSize: saved.size,
+      providerTaskId: getTaskId(job)
     },
     error: null
   });
+
+  if (!updatedJob) {
+    throw new Error(
+      'Video was saved, but the Airtable job could not be updated.'
+    );
+  }
 
   return {
     success: true,
     jobId: job.id,
     storageKey: saved.key,
     contentType,
-    fileSize: saved.size || downloaded.buffer.length
+    fileSize: saved.size
   };
 }
 
@@ -178,12 +176,13 @@ async function saveCompletedRender(job, statusResult) {
 // PROCESS ONE RENDER
 // ============================================
 
-async function monitorRenderLocked(jobId, isLockLost) {
-  let job = await jobQueue.getJob(jobId);
+async function monitorRenderLocked(jobId, checkLock) {
+  const job = await jobQueue.getJob(jobId);
 
   if (!job) {
     return {
       success: false,
+      jobId,
       message: 'Render job not found.'
     };
   }
@@ -192,22 +191,17 @@ async function monitorRenderLocked(jobId, isLockLost) {
     return {
       success: true,
       monitored: false,
-      message: `Job is ${job.status}.`
+      jobId,
+      status: job.status
     };
   }
 
   if (!getTaskId(job)) {
-    return {
-      success: false,
-      monitored: false,
-      message: 'Render job has no provider task ID.'
-    };
+    throw new Error('Render job has no provider task ID.');
   }
 
-  if (isLockLost()) {
-    throw new Error(
-      'Render monitoring lock was lost.'
-    );
+  if (isLockLost(checkLock)) {
+    throw new Error('Render monitoring lock was lost.');
   }
 
   const result = await fetchProviderStatus(job);
@@ -220,17 +214,11 @@ async function monitorRenderLocked(jobId, isLockLost) {
     );
   }
 
-  const status =
-    result.status ||
-    result.state ||
-    'unknown';
+  const status = result.status || result.state || 'unknown';
 
   const progress = Math.min(
     99,
-    Math.max(
-      0,
-      Number(result.progress) || 0
-    )
+    Math.max(0, Number(result.progress) || 0)
   );
 
   if (isFailed(status)) {
@@ -246,19 +234,19 @@ async function monitorRenderLocked(jobId, isLockLost) {
     return {
       success: false,
       monitored: true,
-      status: 'Failed',
-      jobId
+      jobId,
+      status: 'Failed'
     };
   }
 
   if (isCompleted(status)) {
-    if (isLockLost()) {
+    if (isLockLost(checkLock)) {
       throw new Error(
-        'Render monitoring lock was lost before output saving.'
+        'Render monitoring lock was lost before download.'
       );
     }
 
-    return await saveCompletedRender(job, result);
+    return saveCompletedRender(job, result);
   }
 
   if (isPending(status)) {
@@ -277,6 +265,7 @@ async function monitorRenderLocked(jobId, isLockLost) {
     };
   }
 
+  // Unknown provider statuses must not complete a job.
   return {
     success: true,
     monitored: true,
@@ -287,27 +276,22 @@ async function monitorRenderLocked(jobId, isLockLost) {
 }
 
 // ============================================
-// LOCKED MONITOR ENTRY POINT
+// LOCKED ENTRY POINT
 // ============================================
 
 async function monitorRender(jobId) {
   if (!jobId) {
-    throw new Error(
-      'Render job ID is required.'
-    );
+    throw new Error('Render job ID is required.');
   }
 
   const lockResult = await withLock(
     `render-${jobId}`,
-    async ({ isLockLost }) => {
-      return monitorRenderLocked(
-        jobId,
-        isLockLost
-      );
+    async ({ isLockLost: checkLock }) => {
+      return monitorRenderLocked(jobId, checkLock);
     }
   );
 
-  if (!lockResult?.acquired) {
+  if (!lockResult || !lockResult.acquired) {
     return {
       success: true,
       monitored: false,
@@ -317,47 +301,10 @@ async function monitorRender(jobId) {
   }
 
   if (lockResult.lockLost) {
-    throw new Error(
-      'Render monitoring lock was lost.'
-    );
+    throw new Error('Render monitoring lock was lost.');
   }
 
   return lockResult.result;
-}
-
-// ============================================
-// MONITOR MULTIPLE RENDERS
-// ============================================
-
-async function monitorActiveRenders(limit = 5) {
-  const jobs = await jobQueue.getProcessingRenderJobs(limit);
-
-  const results = [];
-
-  for (const job of jobs) {
-    try {
-      const result = await monitorRender(job.id);
-
-      results.push(result);
-    } catch (error) {
-      console.error(
-        `[RenderMonitor] ${job.id}:`,
-        error.message
-      );
-
-      results.push({
-        success: false,
-        jobId: job.id,
-        error: error.message
-      });
-    }
-  }
-
-  return {
-    success: true,
-    checked: results.length,
-    results
-  };
 }
 
 // ============================================
@@ -366,7 +313,6 @@ async function monitorActiveRenders(limit = 5) {
 
 module.exports = {
   monitorRender,
-  monitorActiveRenders,
   monitorRenderLocked,
   saveCompletedRender
 };
