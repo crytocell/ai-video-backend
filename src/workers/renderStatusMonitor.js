@@ -116,7 +116,6 @@ async function saveCompletedRender(
 
   const fileName = makeFileName(job);
 
-  // Recover an asset created by an earlier monitoring attempt.
   const existingAsset = await assetService.findGeneratedAsset({
     jobId: job.id,
     type: 'export',
@@ -156,7 +155,6 @@ async function saveCompletedRender(
     };
   }
 
-  // Download the completed video.
   const download = await downloadRenderOutput(
     job.providerTaskId
   );
@@ -164,7 +162,6 @@ async function saveCompletedRender(
   validateDownload(download);
   ensureLockOwned(isLockLost);
 
-  // Save the video in the main Flow media store.
   const savedMedia = await mediaService.saveMedia({
     userId: job.userId,
     category: 'exports',
@@ -185,7 +182,6 @@ async function saveCompletedRender(
 
   ensureLockOwned(isLockLost);
 
-  // Create the GeneratedAssets record.
   const asset = await assetService.createGeneratedAsset({
     name: fileName,
     userId: job.userId,
@@ -207,7 +203,6 @@ async function saveCompletedRender(
 
   ensureLockOwned(isLockLost);
 
-  // Complete the original generation job.
   const completedJob = await jobQueue.updateJob(
     job.id,
     {
@@ -268,10 +263,6 @@ async function monitorRenderLocked(job, isLockLost) {
 
   const status = normalizeStatus(renderStatus.status);
 
-  // ------------------------------------------
-  // QUEUED / PROCESSING
-  // ------------------------------------------
-
   if (
     status === 'queued' ||
     status === 'processing'
@@ -305,10 +296,6 @@ async function monitorRenderLocked(job, isLockLost) {
     };
   }
 
-  // ------------------------------------------
-  // FAILED
-  // ------------------------------------------
-
   if (
     status === 'failed' ||
     status === 'error'
@@ -336,10 +323,6 @@ async function monitorRenderLocked(job, isLockLost) {
     };
   }
 
-  // ------------------------------------------
-  // CANCELLED
-  // ------------------------------------------
-
   if (
     status === 'cancelled' ||
     status === 'canceled'
@@ -360,10 +343,6 @@ async function monitorRenderLocked(job, isLockLost) {
       status: cancelledJob.status
     };
   }
-
-  // ------------------------------------------
-  // COMPLETED
-  // ------------------------------------------
 
   if (
     status === 'completed' ||
@@ -387,27 +366,27 @@ async function monitorRenderLocked(job, isLockLost) {
 // ============================================
 
 async function monitorRender(jobOrId) {
-  const job = typeof jobOrId === 'string'
-    ? await jobQueue.getJob(jobOrId)
-    : jobOrId;
+  const jobId = typeof jobOrId === 'string'
+    ? jobOrId
+    : jobOrId?.id;
 
-  validateJob(job);
-
-  if (job.status !== 'Processing') {
-    return {
-      success: true,
-      skipped: true,
-      reason: 'JOB_NOT_PROCESSING',
-      jobId: job.id,
-      status: job.status
-    };
+  if (!jobId) {
+    throw new Error('Render job ID is required.');
   }
 
   return withLock(
-    `render-${job.id}`,
+    `render-${jobId}`,
     async ({ isLockLost }) => {
+      ensureLockOwned(isLockLost);
+
+      // Always reload the latest job after acquiring the lock.
+      const latestJob = await jobQueue.getJob(jobId);
+
+      validateJob(latestJob);
+      ensureLockOwned(isLockLost);
+
       return monitorRenderLocked(
-        job,
+        latestJob,
         isLockLost
       );
     }
