@@ -16,38 +16,49 @@ const {
 } = require('./scriptJobProcessor');
 
 const {
+  processLipSyncJob
+} = require('./lipSyncJobProcessor');
+
+const {
   createRenderJob
 } = require('../services/videoRendering');
 
 const MAX_WORKER_ATTEMPTS = 3;
 
 // ============================================
-// FAILURE HANDLING
+// JOB FAILURE HANDLING
 // ============================================
 
-async function markJobFailed(jobId, error) {
+async function handleJobFailure(job, error) {
   const message = error && error.message
     ? error.message
-    : 'Background job failed.';
+    : 'Job processing failed.';
 
   try {
-    await jobQueue.updateJob(jobId, {
+    const latestJob = await jobQueue.getJob(job.id);
+
+    // Provider jobs may still be running remotely.
+    // Keep them Processing so their monitor can finish them.
+    if (latestJob && latestJob.providerTaskId) {
+      await jobQueue.updateJob(job.id, {
+        status: 'Processing',
+        error: message
+      });
+
+      return;
+    }
+
+    await jobQueue.updateJob(job.id, {
       status: 'Failed',
       error: message,
       completedAt: new Date().toISOString()
     });
   } catch (updateError) {
-    throw new Error(
-      `Job failed and its status could not be updated: ${updateError.message}`
+    console.error(
+      'Unable to update failed job:',
+      updateError.message
     );
   }
-
-  return {
-    success: false,
-    jobId,
-    status: 'Failed',
-    error: message
-  };
 }
 
 // ============================================
@@ -55,10 +66,6 @@ async function markJobFailed(jobId, error) {
 // ============================================
 
 async function processVideoQueueJob(job) {
-  if (!job || !job.id) {
-    throw new Error('A valid video job is required.');
-  }
-
   return processVideoJob(job.id);
 }
 
@@ -67,10 +74,6 @@ async function processVideoQueueJob(job) {
 // ============================================
 
 async function processVoiceQueueJob(job) {
-  if (!job || !job.id) {
-    throw new Error('A valid voice job is required.');
-  }
-
   const result = await processVoiceJob({
     userId: job.userId,
     jobId: job.id,
@@ -84,9 +87,7 @@ async function processVoiceQueueJob(job) {
     !Array.isArray(result.audioAssets) ||
     result.audioAssets.length === 0
   ) {
-    throw new Error(
-      'Voice generation did not produce any audio assets.'
-    );
+    throw new Error('Voice processing returned no audio assets.');
   }
 
   const firstAsset = result.audioAssets[0];
@@ -94,32 +95,14 @@ async function processVoiceQueueJob(job) {
   await jobQueue.updateJob(job.id, {
     status: 'Completed',
     progress: 100,
-    storageKey: firstAsset.storageKey || null,
+    storageKey: firstAsset.storageKey,
     outputPayload: {
-      success: true,
-      audioAssets: result.audioAssets.map(asset => ({
-        id: asset.id,
-        name: asset.name,
-        storageKey: asset.storageKey,
-        contentType: asset.contentType,
-        fileSize: asset.fileSize,
-        duration: asset.duration,
-        text: asset.text,
-        accent: asset.accent,
-        language: asset.language,
-        gender: asset.gender,
-        voiceModel: asset.voiceModel
-      }))
+      audioAssets: result.audioAssets
     },
     completedAt: new Date().toISOString()
   });
 
-  return {
-    success: true,
-    jobId: job.id,
-    status: 'Completed',
-    audioAssets: result.audioAssets
-  };
+  return result;
 }
 
 // ============================================
@@ -127,10 +110,6 @@ async function processVoiceQueueJob(job) {
 // ============================================
 
 async function processScriptQueueJob(job) {
-  if (!job || !job.id) {
-    throw new Error('A valid script job is required.');
-  }
-
   const result = await processScriptJob({
     jobId: job.id,
     inputPayload: job.inputPayload || {},
@@ -138,27 +117,55 @@ async function processScriptQueueJob(job) {
   });
 
   if (!result || !result.script) {
-    throw new Error(
-      'Script generation did not return a screenplay.'
-    );
+    throw new Error('Script processing returned no script.');
   }
 
   await jobQueue.updateJob(job.id, {
     status: 'Completed',
     progress: 100,
     outputPayload: {
-      success: true,
       script: result.script
     },
     completedAt: new Date().toISOString()
   });
 
-  return {
-    success: true,
+  return result;
+}
+
+// ============================================
+// LIP-SYNC JOB
+// ============================================
+
+async function processLipSyncQueueJob(job) {
+  const result = await processLipSyncJob({
+    userId: job.userId,
     jobId: job.id,
+    projectId: job.projectId,
+    sceneId: job.sceneId,
+    inputPayload: job.inputPayload || {}
+  });
+
+  if (
+    !result ||
+    !result.success ||
+    !result.storageKey
+  ) {
+    throw new Error('Lip-sync processing did not return a saved video.');
+  }
+
+  await jobQueue.updateJob(job.id, {
     status: 'Completed',
-    script: result.script
-  };
+    progress: 100,
+    storageKey: result.storageKey,
+    outputPayload: {
+      videoAsset: result.asset || null,
+      storageKey: result.storageKey,
+      contentType: result.contentType || 'video/mp4'
+    },
+    completedAt: new Date().toISOString()
+  });
+
+  return result;
 }
 
 // ============================================
@@ -166,44 +173,30 @@ async function processScriptQueueJob(job) {
 // ============================================
 
 async function processRenderQueueJob(job) {
-  if (!job || !job.id) {
-    throw new Error('A valid render job is required.');
-  }
-
-  const inputPayload = job.inputPayload || {};
-
   const result = await createRenderJob({
-    ...inputPayload,
+    ...(job.inputPayload || {}),
     userId: job.userId,
     projectId: job.projectId,
     jobId: job.id
   });
 
   if (!result || !result.taskId) {
-    throw new Error(
-      'Render worker did not return a task ID.'
-    );
+    throw new Error('Render provider did not return a task ID.');
   }
 
   await jobQueue.updateJob(job.id, {
     status: 'Processing',
-    provider: result.provider || 'render-worker',
+    provider: result.provider || job.provider,
     providerTaskId: result.taskId,
     progress: 5,
     workerHeartbeatAt: new Date().toISOString(),
     outputPayload: {
-      taskId: result.taskId,
-      provider: result.provider || 'render-worker',
-      status: result.status || 'Processing'
+      ...(job.outputPayload || {}),
+      renderTaskId: result.taskId
     }
   });
 
-  return {
-    success: true,
-    jobId: job.id,
-    status: 'Processing',
-    taskId: result.taskId
-  };
+  return result;
 }
 
 // ============================================
@@ -211,13 +204,9 @@ async function processRenderQueueJob(job) {
 // ============================================
 
 async function dispatchJob(job) {
-  if (!job || !job.id) {
-    throw new Error('A valid queued job is required.');
-  }
-
-  const jobType = String(
-    job.jobType || ''
-  ).toLowerCase();
+  const jobType = String(job.jobType || '')
+    .toLowerCase()
+    .trim();
 
   switch (jobType) {
     case 'video':
@@ -229,86 +218,86 @@ async function dispatchJob(job) {
     case 'script':
       return processScriptQueueJob(job);
 
+    case 'lipsync':
+    case 'lip-sync':
+      return processLipSyncQueueJob(job);
+
     case 'render':
       return processRenderQueueJob(job);
 
-    case 'lipsync':
-      throw new Error(
-        'Lip-sync queue processing is not connected yet.'
-      );
-
     default:
       throw new Error(
-        `Unsupported job type: ${job.jobType || 'unknown'}.`
+        `Unsupported job type: ${job.jobType}`
       );
   }
 }
 
 // ============================================
-// MAIN QUEUE WORKER
+// PROCESS NEXT QUEUED JOB
 // ============================================
 
 async function processNextJob() {
   const queuedJobs = await jobQueue.getQueuedJobs(1);
 
-  if (
-    !Array.isArray(queuedJobs) ||
-    queuedJobs.length === 0
-  ) {
+  if (!Array.isArray(queuedJobs) || queuedJobs.length === 0) {
     return {
-      success: true,
       processed: false,
       reason: 'NO_QUEUED_JOBS'
     };
   }
 
-  const queuedJob = queuedJobs[0];
+  const job = queuedJobs[0];
 
-  if (!queuedJob || !queuedJob.id) {
+  if (!job || !job.id) {
     return {
-      success: false,
       processed: false,
-      reason: 'INVALID_QUEUED_JOB'
+      reason: 'INVALID_JOB'
+    };
+  }
+
+  const attempts = Number(job.workerAttempts || 0);
+
+  if (attempts >= MAX_WORKER_ATTEMPTS) {
+    await jobQueue.updateJob(job.id, {
+      status: 'Failed',
+      error: 'Maximum worker attempts exceeded.',
+      completedAt: new Date().toISOString()
+    });
+
+    return {
+      processed: false,
+      jobId: job.id,
+      reason: 'MAX_ATTEMPTS_EXCEEDED'
     };
   }
 
   try {
-    if (
-      Number(queuedJob.workerAttempts || 0) >=
-      MAX_WORKER_ATTEMPTS
-    ) {
-      return await markJobFailed(
-        queuedJob.id,
-        new Error('Maximum worker attempts exceeded.')
-      );
-    }
+    await jobQueue.incrementAttempt(job.id);
 
-    const job = await jobQueue.incrementAttempt(
-      queuedJob.id
-    );
-
-    if (!job) {
-      throw new Error('Unable to claim queued job.');
-    }
-
-    await jobQueue.updateJob(job.id, {
-      workerHeartbeatAt: new Date().toISOString()
-    });
+    await jobQueue.heartbeat(job.id);
 
     const result = await dispatchJob(job);
 
     return {
-      success: true,
       processed: true,
       jobId: job.id,
       jobType: job.jobType,
       result
     };
   } catch (error) {
-    return markJobFailed(
-      queuedJob.id,
-      error
+    console.error(
+      `Job ${job.id} failed:`,
+      error.message
     );
+
+    await handleJobFailure(job, error);
+
+    return {
+      processed: true,
+      jobId: job.id,
+      failed: true,
+      error: error.message
+    };
   }
 }
 
@@ -317,12 +306,12 @@ async function processNextJob() {
 // ============================================
 
 module.exports = {
-  MAX_WORKER_ATTEMPTS,
   processNextJob,
   dispatchJob,
   processVideoQueueJob,
   processVoiceQueueJob,
   processScriptQueueJob,
+  processLipSyncQueueJob,
   processRenderQueueJob,
-  markJobFailed
+  handleJobFailure
 };
