@@ -1,151 +1,149 @@
 
-// src/providers/video/huggingfaceLtx.js
+'use strict';
 
-const SPACE_URL = (
-  process.env.HF_SPACE_URL ||
-  'https://lightricks-ltx-video-distilled.hf.space'
-).replace(/\/+$/, '');
+const env = require('../../config/env');
 
-const API_NAME = 'text_to_video';
+const DEFAULT_TIMEOUT_MS = 180000;
 
-const getHeaders = () => {
+function getEndpoint() {
+  const endpoint = env.HF_VIDEO_SPACE_URL;
+
+  if (!endpoint) {
+    throw new Error('HF_VIDEO_SPACE_URL is not configured.');
+  }
+
+  return endpoint.replace(/\/+$/, '');
+}
+
+function getHeaders() {
   const headers = {
-    'Content-Type': 'application/json'
+    'Content-Type': 'application/json',
+    Accept: 'application/json'
   };
 
-  if (process.env.HF_TOKEN) {
-    headers.Authorization = `Bearer ${process.env.HF_TOKEN}`;
+  if (env.HF_TOKEN) {
+    headers.Authorization = `Bearer ${env.HF_TOKEN}`;
   }
 
   return headers;
-};
+}
 
-const getDimensions = (aspectRatio) => {
-  const dimensions = {
-    '1280:720': { width: 704, height: 512 },
-    '720:1280': { width: 512, height: 704 },
-    '960:960': { width: 512, height: 512 }
-  };
+async function readJson(response) {
+  const text = await response.text();
 
-  return dimensions[aspectRatio] || dimensions['1280:720'];
-};
+  let data;
 
-exports.submitTextToVideo = async ({
-  prompt,
-  duration,
-  aspectRatio
-}) => {
-  if (!SPACE_URL.startsWith('https://')) {
-    throw new Error('Invalid Hugging Face Space URL');
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    throw new Error('Hugging Face returned an invalid response.');
   }
-
-  const { width, height } = getDimensions(aspectRatio);
-
-  const data = [
-    prompt,
-    'worst quality, blurry, distorted, watermark',
-    '',
-    '',
-    height,
-    width,
-    'text-to-video',
-    Number(duration),
-    9,
-    42,
-    true,
-    1,
-    true
-  ];
-
-  const response = await fetch(
-    `${SPACE_URL}/gradio_api/call/${API_NAME}`,
-    {
-      method: 'POST',
-      headers: getHeaders(),
-      body: JSON.stringify({ data }),
-      signal: AbortSignal.timeout(20000)
-    }
-  );
-
-  const result = await response.json().catch(() => ({}));
 
   if (!response.ok) {
     throw new Error(
-      result.error ||
-      `Hugging Face submission failed: HTTP ${response.status}`
+      data.error ||
+      data.message ||
+      `Hugging Face request failed: HTTP ${response.status}`
     );
   }
 
-  if (!result.event_id) {
-    throw new Error('Hugging Face did not return a generation ID');
+  return data;
+}
+
+function normalizeResult(data) {
+  const taskId =
+    data.taskId ||
+    data.task_id ||
+    data.id ||
+    data.event_id;
+
+  if (!taskId) {
+    throw new Error(
+      'Hugging Face did not return a task ID.'
+    );
   }
 
   return {
-    eventId: result.event_id
+    success: true,
+    pending: true,
+    taskId: String(taskId),
+    provider: 'huggingface-ltx',
+    status: data.status || 'Processing',
+    progress: Number(data.progress) || 0,
+    output: data
   };
-};
+}
 
-exports.waitForVideo = async (eventId) => {
+async function submitVideo(input = {}) {
+  if (!input.prompt) {
+    throw new Error('Video prompt is required.');
+  }
+
+  const controller = new AbortController();
+
+  const timeout = setTimeout(
+    () => controller.abort(),
+    Number(env.PROVIDER_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS
+  );
+
+  try {
+    const response = await fetch(
+      `${getEndpoint()}/generate`,
+      {
+        method: 'POST',
+        headers: getHeaders(),
+        signal: controller.signal,
+        body: JSON.stringify({
+          prompt: input.prompt,
+          negative_prompt: input.negativePrompt || '',
+          duration: input.duration,
+          aspect_ratio: input.aspectRatio || '16:9',
+          model: input.model || 'ltx-video',
+          seed: input.seed
+        })
+      }
+    );
+
+    const data = await readJson(response);
+
+    return normalizeResult(data);
+  } catch (error) {
+    if (error.name === 'AbortError') {
+      throw new Error('Hugging Face video request timed out.');
+    }
+
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function getTaskStatus(taskId) {
+  if (!taskId) {
+    throw new Error('Provider task ID is required.');
+  }
+
   const response = await fetch(
-    `${SPACE_URL}/gradio_api/call/${API_NAME}/${encodeURIComponent(eventId)}`,
+    `${getEndpoint()}/status/${encodeURIComponent(taskId)}`,
     {
       method: 'GET',
-      headers: getHeaders(),
-      signal: AbortSignal.timeout(13 * 60 * 1000)
+      headers: getHeaders()
     }
   );
 
-  if (!response.ok) {
-    throw new Error(
-      `Unable to retrieve generated video: HTTP ${response.status}`
-    );
-  }
+  const data = await readJson(response);
 
-  const raw = await response.text();
-  const blocks = raw.split(/\r?\n\r?\n/).filter(Boolean);
+  return {
+    success: true,
+    taskId,
+    status: data.status || 'Processing',
+    progress: Number(data.progress) || 0,
+    videoUrl: data.videoUrl || data.video_url || null,
+    output: data
+  };
+}
 
-  for (const block of blocks.reverse()) {
-    const eventMatch = block.match(/^event:\s*(\S+)/m);
-    const dataMatch = block.match(/^data:\s*(.+)$/m);
-
-    if (!eventMatch || !dataMatch) continue;
-
-    if (eventMatch[1] === 'error') {
-      throw new Error(
-        `Video model error: ${dataMatch[1].slice(0, 500)}`
-      );
-    }
-
-    if (eventMatch[1] !== 'complete') continue;
-
-    let payload;
-
-    try {
-      payload = JSON.parse(dataMatch[1]);
-    } catch {
-      throw new Error('Invalid video result returned by Hugging Face');
-    }
-
-    const output = Array.isArray(payload)
-      ? payload[0]
-      : payload;
-
-    const videoUrl =
-      output?.video?.url ||
-      output?.url ||
-      output?.video_url ||
-      (typeof output === 'string' ? output : null);
-
-    if (!videoUrl || !videoUrl.startsWith('http')) {
-      throw new Error('The model completed without a valid video URL');
-    }
-
-    return {
-      videoUrl
-    };
-  }
-
-  throw new Error(
-    'The video-generation stream ended without a completed result'
-  );
+module.exports = {
+  submitVideo,
+  getTaskStatus
 };
