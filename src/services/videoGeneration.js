@@ -8,114 +8,97 @@ const huggingfaceLtx = require('../providers/video/huggingfaceLtx');
 const lightningWorker = require('../providers/video/lightningWorker');
 
 const MAX_SCENE_DURATION = 8.5;
-const MAX_TOTAL_DURATION = 30;
+const MAX_VIDEO_DURATION = 30;
 
-const SUPPORTED_ASPECT_RATIOS = [
+const ALLOWED_ASPECT_RATIOS = [
   '16:9',
   '9:16',
   '1:1'
 ];
 
-// ============================================
-// NORMALIZE JOB
-// ============================================
-
 function normalizeJob(job) {
   if (!job) {
-    throw new Error('Video generation job not found.');
+    throw new Error('Video job is required.');
   }
 
-  const payload = job.payload || {};
+  const payload = job.inputPayload || {};
 
   const prompt = String(
-    payload.prompt || payload.description || ''
+    payload.prompt ||
+    payload.description ||
+    job.prompt ||
+    ''
   ).trim();
 
   if (!prompt) {
-    throw new Error('A video generation prompt is required.');
+    throw new Error('A video prompt is required.');
   }
 
   const duration = Number(
-    payload.duration || payload.sceneDuration || 5
+    payload.duration ||
+    job.duration ||
+    0
   );
 
-  const totalDuration = Number(
-    payload.totalDuration || duration
-  );
+  if (!Number.isFinite(duration) || duration <= 0) {
+    throw new Error('A valid video duration is required.');
+  }
 
-  const aspectRatio = payload.aspectRatio || '16:9';
-
-  if (
-    !Number.isFinite(duration) ||
-    duration <= 0 ||
-    duration > MAX_SCENE_DURATION
-  ) {
+  if (duration > MAX_SCENE_DURATION) {
     throw new Error(
-      `Scene duration must be between 0 and ${MAX_SCENE_DURATION} seconds.`
+      `Individual video scenes cannot exceed ${MAX_SCENE_DURATION} seconds.`
     );
   }
+
+  const totalDuration = Number(
+    payload.totalDuration ||
+    payload.total_duration ||
+    duration
+  );
 
   if (
     !Number.isFinite(totalDuration) ||
     totalDuration <= 0 ||
-    totalDuration > MAX_TOTAL_DURATION
+    totalDuration > MAX_VIDEO_DURATION
   ) {
     throw new Error(
-      `Total video duration cannot exceed ${MAX_TOTAL_DURATION} seconds.`
+      `The assembled video cannot exceed ${MAX_VIDEO_DURATION} seconds.`
     );
   }
 
-  if (!SUPPORTED_ASPECT_RATIOS.includes(aspectRatio)) {
+  const aspectRatio = String(
+    payload.aspectRatio ||
+    job.aspectRatio ||
+    '16:9'
+  );
+
+  if (!ALLOWED_ASPECT_RATIOS.includes(aspectRatio)) {
     throw new Error('Unsupported video aspect ratio.');
   }
 
   return {
-    jobId: job.id,
-    userId: job.userId,
-    projectId: job.projectId,
-    sceneId: job.sceneId,
-
     prompt,
-    negativePrompt: payload.negativePrompt || '',
+    negativePrompt:
+      payload.negativePrompt ||
+      payload.negative_prompt ||
+      '',
     duration,
     totalDuration,
     aspectRatio,
-
     model: payload.model || job.model || null,
     seed: payload.seed ?? null,
-
-    inputPayload: payload
+    projectId: job.projectId,
+    sceneId: job.sceneId
   };
 }
 
-// ============================================
-// PROVIDER NORMALIZATION
-// ============================================
-
-function normalizeProviderName(provider) {
-  if (typeof provider === 'string') {
-    return provider.toLowerCase();
-  }
-
-  if (provider && typeof provider === 'object') {
-    return String(
-      provider.id ||
-      provider.name ||
-      provider.provider ||
-      ''
-    ).toLowerCase();
-  }
-
-  return '';
-}
-
 function getProviderAdapter(provider) {
-  const name = normalizeProviderName(provider);
+  const name = String(provider || '').toLowerCase();
 
   if (
     name.includes('huggingface') ||
     name.includes('ltx') ||
-    name.includes('hf')
+    name === 'hf'
   ) {
     return {
       name: 'huggingface-ltx',
@@ -131,20 +114,23 @@ function getProviderAdapter(provider) {
   }
 
   throw new Error(
-    `No video adapter is configured for provider: ${name || 'unknown'}.`
+    `Unsupported video provider: ${provider || 'unknown'}`
   );
 }
 
 function normalizeProviderResult(result) {
   if (!result || typeof result !== 'object') {
-    throw new Error('Video provider returned an invalid response.');
+    throw new Error(
+      'Video provider returned an invalid response.'
+    );
   }
 
   const taskId =
     result.taskId ||
+    result.task_id ||
     result.providerTaskId ||
     result.id ||
-    result.requestId;
+    result.event_id;
 
   if (!taskId) {
     throw new Error(
@@ -155,119 +141,123 @@ function normalizeProviderResult(result) {
   return {
     taskId: String(taskId),
     status: result.status || 'Processing',
-    progress: Number(result.progress) || 0,
-    output: result.output || result
+    progress: Number(result.progress) || 1,
+    provider: result.provider || null,
+    pending: true
   };
 }
 
-// ============================================
-// PROVIDER SUBMISSION
-// ============================================
-
-async function submitToProvider(adapter, input) {
-  const methods = [
-    'submitVideo',
-    'generateVideo',
-    'textToVideo',
-    'submitTextToVideo',
-    'createVideo'
-  ];
-
-  for (const method of methods) {
-    if (typeof adapter[method] === 'function') {
-      return adapter[method](input);
-    }
+async function submitToProvider(adapter, specification) {
+  if (
+    !adapter ||
+    typeof adapter.submitVideo !== 'function'
+  ) {
+    throw new Error(
+      'The selected video provider does not support video submission.'
+    );
   }
 
-  throw new Error(
-    'The selected video provider has no supported submission method.'
-  );
+  return adapter.submitVideo({
+    prompt: specification.prompt,
+    negativePrompt: specification.negativePrompt,
+    duration: specification.duration,
+    aspectRatio: specification.aspectRatio,
+    model: specification.model,
+    seed: specification.seed
+  });
 }
 
-// ============================================
-// PROCESS VIDEO JOB
-// ============================================
-
 async function processVideoJob(jobId) {
+  if (!jobId) {
+    throw new Error('Video job ID is required.');
+  }
+
   const job = await jobQueue.getJob(jobId);
 
   if (!job) {
-    throw new Error('Video generation job not found.');
+    throw new Error('Video job not found.');
   }
 
   if (job.jobType !== 'video') {
-    throw new Error('This is not a video generation job.');
+    throw new Error('This job is not a video-generation job.');
   }
 
   if (job.status !== 'Processing') {
     throw new Error(
-      `Cannot submit video job with status ${job.status}.`
+      'Video job must be Processing before provider submission.'
     );
   }
 
-  const input = normalizeJob(job);
+  // Prevent accidental duplicate provider submissions.
+  if (job.providerTaskId) {
+    return {
+      success: true,
+      pending: true,
+      provider: job.provider,
+      providerTaskId: job.providerTaskId,
+      taskId: job.providerTaskId,
+      status: 'Processing'
+    };
+  }
+
+  const specification = normalizeJob(job);
 
   let selectedProvider;
 
   if (job.provider) {
-    selectedProvider = job.provider;
+    selectedProvider = getProviderAdapter(job.provider);
   } else {
     const selection = await selectGpuProvider();
 
-    selectedProvider =
-      selection.provider ||
-      selection;
-
-    if (!selectedProvider) {
+    if (!selection || !selection.provider) {
       throw new Error('No available video provider was selected.');
     }
+
+    selectedProvider = getProviderAdapter(
+      selection.provider
+    );
   }
 
-  const selected = getProviderAdapter(selectedProvider);
-
-  const providerInput = {
-    ...input,
-    provider: selected.name
-  };
-
-  const providerResult = await submitToProvider(
-    selected.adapter,
-    providerInput
+  const response = await submitToProvider(
+    selectedProvider.adapter,
+    specification
   );
 
-  const normalized = normalizeProviderResult(providerResult);
+  const normalized = normalizeProviderResult(response);
+
+  const provider = normalized.provider ||
+    selectedProvider.name;
 
   await jobQueue.updateJob(jobId, {
-    status: 'Processing',
-    provider: selected.name,
+    provider,
     providerTaskId: normalized.taskId,
+    status: 'Processing',
     progress: normalized.progress,
-    output: normalized.output,
+    prompt: specification.prompt,
+    duration: specification.duration,
+    aspectRatio: specification.aspectRatio,
+    workerHeartbeatAt: new Date().toISOString(),
     error: null
   });
 
   return {
     success: true,
     pending: true,
-    processed: true,
-
-    jobId,
-
-    provider: selected.name,
+    provider,
     providerTaskId: normalized.taskId,
-
-    status: normalized.status,
+    taskId: normalized.taskId,
+    status: 'Processing',
     progress: normalized.progress
   };
 }
 
-// ============================================
-// EXPORTS
-// ============================================
-
 module.exports = {
-  processVideoJob,
+  MAX_SCENE_DURATION,
+  MAX_VIDEO_DURATION,
+  ALLOWED_ASPECT_RATIOS,
   normalizeJob,
   normalizeProviderResult,
-  getProviderAdapter
+  getProviderAdapter,
+  submitToProvider,
+  processVideoJob
 };
