@@ -66,7 +66,11 @@ function sanitizeFileName(fileName) {
     .replace(/-+/g, '-')
     .slice(0, 180);
 
-  if (!safeName || safeName === '.' || safeName === '..') {
+  if (
+    !safeName ||
+    safeName === '.' ||
+    safeName === '..'
+  ) {
     throw new Error('Invalid file name.');
   }
 
@@ -92,12 +96,6 @@ function validateStorageKey(userId, key) {
   return key;
 }
 
-function validateContentType(contentType) {
-  if (!ALLOWED_CONTENT_TYPES.includes(contentType)) {
-    throw new Error('Unsupported media content type.');
-  }
-}
-
 function validateBuffer(buffer) {
   if (!Buffer.isBuffer(buffer)) {
     throw new Error('Media must be supplied as a Buffer.');
@@ -119,12 +117,10 @@ function validateBuffer(buffer) {
 async function saveMedia(input = {}) {
   const {
     userId,
-    projectId = null,
     category,
     fileName,
     contentType,
-    buffer,
-    storageKey
+    buffer
   } = input;
 
   validateUserId(userId);
@@ -132,11 +128,17 @@ async function saveMedia(input = {}) {
 
   const safeFileName = sanitizeFileName(fileName);
 
-  validateContentType(contentType);
+  if (!ALLOWED_CONTENT_TYPES.includes(contentType)) {
+    throw new Error('Unsupported media content type.');
+  }
+
   validateBuffer(buffer);
 
-  // Validate media using the storage configuration.
-  const fileValidation = await validateFile({
+  // storage.js expects contentType and size as
+  // separate arguments.
+  validateFile(contentType, buffer.length);
+
+  const result = await uploadMedia({
     userId,
     category,
     fileName: safeFileName,
@@ -144,38 +146,15 @@ async function saveMedia(input = {}) {
     buffer
   });
 
-  if (fileValidation === false) {
-    throw new Error('Media file validation failed.');
-  }
-
-  let finalKey = null;
-
-  if (storageKey) {
-    finalKey = validateStorageKey(userId, storageKey);
-  }
-
-  const result = await uploadMedia({
-    userId,
-    projectId,
-    category,
-    fileName: safeFileName,
-    contentType,
-    buffer,
-    storageKey: finalKey || undefined
-  });
-
-  if (!result || result.success === false || !result.key) {
-    throw new Error(
-      result?.message || 'Unable to save media.'
-    );
+  if (!result || !result.key) {
+    throw new Error('Unable to save media.');
   }
 
   return {
     success: true,
     key: result.key,
     size: result.size || buffer.length,
-    contentType: result.contentType || contentType,
-    existing: Boolean(result.existing)
+    contentType: result.contentType || contentType
   };
 }
 
@@ -190,8 +169,6 @@ async function retrieveMedia(input = {}) {
     storageKey
   } = input;
 
-  validateUserId(userId);
-
   const finalKey = validateStorageKey(
     userId,
     key || storageKey
@@ -205,16 +182,12 @@ async function retrieveMedia(input = {}) {
     throw error;
   }
 
-  const buffer = Buffer.isBuffer(result)
-    ? result
-    : result.buffer;
-
-  if (!Buffer.isBuffer(buffer)) {
+  if (!Buffer.isBuffer(result.buffer)) {
     throw new Error('Stored media returned invalid data.');
   }
 
   return {
-    buffer,
+    buffer: result.buffer,
     metadata: result.metadata || {}
   };
 }
@@ -230,18 +203,12 @@ async function removeMedia(input = {}) {
     storageKey
   } = input;
 
-  validateUserId(userId);
-
   const finalKey = validateStorageKey(
     userId,
     key || storageKey
   );
 
-  const result = await deleteMedia(finalKey);
-
-  if (result === false) {
-    throw new Error('Unable to delete media.');
-  }
+  await deleteMedia(finalKey);
 
   return {
     success: true,
