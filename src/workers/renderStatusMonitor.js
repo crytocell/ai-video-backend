@@ -3,6 +3,7 @@
 
 const jobQueue = require('../services/jobQueue');
 const mediaService = require('../services/mediaService');
+const assetService = require('../services/assetService');
 
 const {
   getRenderStatus,
@@ -13,303 +14,134 @@ const {
   withLock
 } = require('../services/workerLock');
 
-const MAX_VIDEO_SIZE = 100 * 1024 * 1024;
+async function saveCompletedRender(job, status) {
+  const outputUrl =
+    status.outputUrl ||
+    status.videoUrl ||
+    status.url;
 
-// ============================================
-// HELPERS
-// ============================================
-
-function normalizeStatus(status) {
-  return String(status || '')
-    .toLowerCase()
-    .trim();
-}
-
-function isCompleted(status) {
-  return [
-    'completed',
-    'complete',
-    'succeeded',
-    'success',
-    'finished'
-  ].includes(normalizeStatus(status));
-}
-
-function isFailed(status) {
-  return [
-    'failed',
-    'error',
-    'cancelled',
-    'canceled'
-  ].includes(normalizeStatus(status));
-}
-
-function isPending(status) {
-  return [
-    'queued',
-    'pending',
-    'processing',
-    'running',
-    'rendering',
-    'in_progress'
-  ].includes(normalizeStatus(status));
-}
-
-function isLockLost(checkLock) {
-  return typeof checkLock === 'function' && checkLock();
-}
-
-function getTaskId(job) {
-  return job.providerTaskId || null;
-}
-
-function getDownloadUrl(result) {
-  return (
-    result.videoUrl ||
-    result.outputUrl ||
-    result.downloadUrl ||
-    result.output?.videoUrl ||
-    result.output?.url ||
-    null
-  );
-}
-
-// ============================================
-// FETCH PROVIDER STATUS
-// ============================================
-
-async function fetchProviderStatus(job) {
-  const taskId = getTaskId(job);
-
-  if (!taskId) {
-    throw new Error('Render job has no provider task ID.');
+  if (!outputUrl) {
+    throw new Error('Completed render did not return an output URL.');
   }
 
-  return getRenderStatus(taskId);
-}
+  const downloaded = await downloadRenderOutput(outputUrl);
 
-// ============================================
-// SAVE COMPLETED VIDEO
-// ============================================
-
-async function saveCompletedRender(job, statusResult) {
-  const downloadUrl = getDownloadUrl(statusResult);
-
-  if (!downloadUrl) {
-    throw new Error(
-      'Completed render has no downloadable video URL.'
-    );
+  if (!downloaded || !Buffer.isBuffer(downloaded.buffer)) {
+    throw new Error('Unable to download completed render.');
   }
 
-  const downloaded = await downloadRenderOutput(
-    downloadUrl,
-    {
-      maxBytes: MAX_VIDEO_SIZE
-    }
-  );
-
-  if (
-    !downloaded ||
-    !Buffer.isBuffer(downloaded.buffer)
-  ) {
-    throw new Error('Render provider returned invalid video data.');
-  }
-
-  if (
-    downloaded.buffer.length === 0 ||
-    downloaded.buffer.length > MAX_VIDEO_SIZE
-  ) {
-    throw new Error('Rendered video has an invalid file size.');
-  }
-
-  const contentType =
-    downloaded.contentType || 'video/mp4';
-
-  if (!contentType.startsWith('video/')) {
-    throw new Error('Downloaded file is not a video.');
-  }
-
-  // Save using the actual mediaService interface.
   const saved = await mediaService.saveMedia({
     userId: job.userId,
-    projectId: job.projectId,
-    category: 'videos',
-    fileName: `render-${job.id}.mp4`,
-    contentType,
+    category: 'exports',
+    fileName: `flow-render-${job.id}.mp4`,
+    contentType: downloaded.contentType || 'video/mp4',
     buffer: downloaded.buffer
   });
 
-  if (!saved || !saved.success || !saved.key) {
-    throw new Error('Unable to save completed video.');
+  let asset;
+
+  try {
+    asset = await assetService.createGeneratedAsset({
+      name: `Completed video ${job.id}`,
+      userId: job.userId,
+      projectId: job.projectId,
+      jobId: job.id,
+      sceneId: job.sceneId,
+      type: 'video',
+      storageKey: saved.key,
+      contentType: saved.contentType,
+      fileSize: saved.size,
+      duration: status.duration,
+      provider: job.provider || 'render-worker'
+    });
+  } catch (error) {
+    // Keep the saved media. Do not delete a completed video
+    // merely because Airtable asset registration failed.
+    console.error('Render asset registration failed:', error);
+    throw error;
   }
 
-  // Use the actual key returned by storage.
-  const updatedJob = await jobQueue.updateJob(job.id, {
+  await jobQueue.updateJob(job.id, {
     status: 'Completed',
     progress: 100,
     storageKey: saved.key,
-    output: {
+    videoUrl: null,
+    outputPayload: {
+      assetId: asset.id,
       storageKey: saved.key,
-      contentType,
-      fileSize: saved.size,
-      providerTaskId: getTaskId(job)
+      contentType: saved.contentType,
+      fileSize: saved.size
     },
-    error: null
+    error: null,
+    completedAt: new Date().toISOString()
   });
-
-  if (!updatedJob) {
-    throw new Error(
-      'Video was saved, but the Airtable job could not be updated.'
-    );
-  }
 
   return {
     success: true,
-    jobId: job.id,
-    storageKey: saved.key,
-    contentType,
-    fileSize: saved.size
+    asset,
+    storageKey: saved.key
   };
 }
 
-// ============================================
-// PROCESS ONE RENDER
-// ============================================
-
-async function monitorRenderLocked(jobId, checkLock) {
-  const job = await jobQueue.getJob(jobId);
-
-  if (!job) {
-    return {
-      success: false,
-      jobId,
-      message: 'Render job not found.'
-    };
+async function monitorRender(job) {
+  if (!job || !job.id || !job.providerTaskId) {
+    throw new Error('A valid render job and provider task ID are required.');
   }
 
   if (job.status !== 'Processing') {
     return {
-      success: true,
-      monitored: false,
-      jobId,
-      status: job.status
+      success: false,
+      skipped: true,
+      reason: 'Job is not processing.'
     };
   }
 
-  if (!getTaskId(job)) {
-    throw new Error('Render job has no provider task ID.');
+  const status = await getRenderStatus(job.providerTaskId);
+
+  const currentStatus = String(
+    status.status || status.state || ''
+  ).toLowerCase();
+
+  if (
+    ['completed', 'complete', 'succeeded', 'success'].includes(currentStatus)
+  ) {
+    return saveCompletedRender(job, status);
   }
 
-  if (isLockLost(checkLock)) {
-    throw new Error('Render monitoring lock was lost.');
-  }
-
-  const result = await fetchProviderStatus(job);
-
-  if (!result || result.success === false) {
-    throw new Error(
-      result?.error ||
-      result?.message ||
-      'Unable to retrieve render status.'
-    );
-  }
-
-  const status = result.status || result.state || 'unknown';
-
-  const progress = Math.min(
-    99,
-    Math.max(0, Number(result.progress) || 0)
-  );
-
-  if (isFailed(status)) {
-    await jobQueue.updateJob(jobId, {
+  if (
+    ['failed', 'error', 'cancelled', 'canceled'].includes(currentStatus)
+  ) {
+    await jobQueue.updateJob(job.id, {
       status: 'Failed',
-      progress,
-      error:
-        result.error ||
-        result.message ||
-        'External video rendering failed.'
+      error: status.error || 'Render provider failed.',
+      completedAt: new Date().toISOString()
     });
 
     return {
       success: false,
-      monitored: true,
-      jobId,
       status: 'Failed'
     };
   }
 
-  if (isCompleted(status)) {
-    if (isLockLost(checkLock)) {
-      throw new Error(
-        'Render monitoring lock was lost before download.'
-      );
-    }
+  await jobQueue.updateJob(job.id, {
+    status: 'Processing',
+    progress: Number.isFinite(Number(status.progress))
+      ? Math.min(99, Math.max(0, Number(status.progress)))
+      : job.progress || 0
+  });
 
-    return saveCompletedRender(job, result);
-  }
-
-  if (isPending(status)) {
-    await jobQueue.updateJob(jobId, {
-      status: 'Processing',
-      progress
-    });
-
-    return {
-      success: true,
-      monitored: true,
-      pending: true,
-      jobId,
-      status,
-      progress
-    };
-  }
-
-  // Unknown provider statuses must not complete a job.
   return {
     success: true,
-    monitored: true,
     pending: true,
-    jobId,
-    status: 'unknown'
+    status: currentStatus || 'processing'
   };
 }
 
-// ============================================
-// LOCKED ENTRY POINT
-// ============================================
-
-async function monitorRender(jobId) {
-  if (!jobId) {
-    throw new Error('Render job ID is required.');
-  }
-
-  const lockResult = await withLock(
-    `render-${jobId}`,
-    async ({ isLockLost: checkLock }) => {
-      return monitorRenderLocked(jobId, checkLock);
-    }
-  );
-
-  if (!lockResult || !lockResult.acquired) {
-    return {
-      success: true,
-      monitored: false,
-      jobId,
-      message: 'Another worker owns this render lock.'
-    };
-  }
-
-  if (lockResult.lockLost) {
-    throw new Error('Render monitoring lock was lost.');
-  }
-
-  return lockResult.result;
+async function monitorRenderLocked(job) {
+  return withLock(`render-${job.id}`, async () => {
+    return monitorRender(job);
+  });
 }
-
-// ============================================
-// EXPORTS
-// ============================================
 
 module.exports = {
   monitorRender,
