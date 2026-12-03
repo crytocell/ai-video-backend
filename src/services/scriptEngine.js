@@ -1,354 +1,366 @@
 
-const MAX_PROMPT_LENGTH = 5000;
-const MAX_SCRIPT_LENGTH = 30000;
-const MAX_SCENES = 10;
+'use strict';
+
+const { generateText } = require('../providers/text/textWorker');
+
+const MAX_TOTAL_DURATION = 30;
 const MAX_SCENE_DURATION = 8.5;
+const MAX_SCENES = 20;
+const MAX_IDEA_LENGTH = 5000;
 
-const ALLOWED_ASPECT_RATIOS = ['16:9', '9:16', '1:1'];
+const SYSTEM_PROMPT = `
+You are a professional film screenwriter and AI video production director.
 
-const ALLOWED_ACCENTS = [
-  'American',
-  'British',
-  'Nigerian',
-  'Neutral'
-];
+Create cinematic, visually detailed scripts for short AI-generated videos.
 
-function cleanText(value, maxLength, fieldName, required = false) {
-  if (value === undefined || value === null) {
-    if (required) {
-      throw new Error(`${fieldName} is required.`);
+Rules:
+1. Write in English.
+2. Make every scene visually understandable.
+3. Describe character actions, expressions, camera movement and environment.
+4. Keep character appearances consistent across scenes.
+5. Include dialogue only when appropriate.
+6. Give every scene a duration between 1 and 8.5 seconds.
+7. Keep the total video duration at or below 30 seconds.
+8. Return valid JSON only.
+9. Do not include Markdown code fences.
+10. Do not exceed the requested scene count.
+
+Return this structure:
+{
+  "title": "Video title",
+  "description": "Short summary",
+  "genre": "Genre",
+  "totalDuration": 20,
+  "scenes": [
+    {
+      "sceneNumber": 1,
+      "name": "Opening",
+      "description": "What happens visually",
+      "prompt": "Detailed cinematic generation prompt",
+      "duration": 5,
+      "dialogue": []
     }
+  ]
+}
+`;
 
-    return '';
+// ============================================
+// VALIDATION
+// ============================================
+
+function validateIdea(idea) {
+  if (
+    typeof idea !== 'string' ||
+    !idea.trim()
+  ) {
+    throw new Error(
+      'A story idea is required.'
+    );
   }
 
-  if (typeof value !== 'string') {
-    throw new Error(`${fieldName} must be text.`);
+  if (idea.length > MAX_IDEA_LENGTH) {
+    throw new Error(
+      'Story idea is too long.'
+    );
   }
 
-  const cleaned = value.trim();
-
-  if (required && !cleaned) {
-    throw new Error(`${fieldName} is required.`);
-  }
-
-  if (cleaned.length > maxLength) {
-    throw new Error(`${fieldName} cannot exceed ${maxLength} characters.`);
-  }
-
-  return cleaned;
+  return idea.trim();
 }
 
-function validateScriptRequest(input = {}) {
-  const prompt = cleanText(
-    input.prompt,
-    MAX_PROMPT_LENGTH,
-    'Video idea',
-    true
-  );
+function normalizeDuration(value) {
+  const duration = Number(value);
 
-  const genre = cleanText(input.genre, 80, 'Genre') || 'Drama';
-  const tone = cleanText(input.tone, 80, 'Tone') || 'Cinematic';
-  const language = cleanText(input.language, 60, 'Language') || 'English';
-  const style = cleanText(input.style, 150, 'Visual style') || 'Realistic cinematic';
-
-  const duration = Number(input.duration || 30);
-
-  if (!Number.isFinite(duration) || duration < 3 || duration > 30) {
-    throw new Error('Video duration must be between 3 and 30 seconds.');
+  if (
+    !Number.isFinite(duration) ||
+    duration < 1 ||
+    duration > MAX_SCENE_DURATION
+  ) {
+    throw new Error(
+      `Each scene must last between 1 and ${MAX_SCENE_DURATION} seconds.`
+    );
   }
 
-  const aspectRatio = input.aspectRatio || '16:9';
+  return Math.round(duration * 100) / 100;
+}
 
-  if (!ALLOWED_ASPECT_RATIOS.includes(aspectRatio)) {
-    throw new Error('Aspect ratio must be 16:9, 9:16, or 1:1.');
+function normalizeScene(scene, index) {
+  if (!scene || typeof scene !== 'object') {
+    throw new Error(
+      `Scene ${index + 1} is invalid.`
+    );
   }
 
-  const accent = input.accent || 'American';
+  const description = String(
+    scene.description || ''
+  ).trim();
 
-  if (!ALLOWED_ACCENTS.includes(accent)) {
-    throw new Error('Accent must be American, British, Nigerian, or Neutral.');
+  const prompt = String(
+    scene.prompt || ''
+  ).trim();
+
+  if (!description || !prompt) {
+    throw new Error(
+      `Scene ${index + 1} requires a description and prompt.`
+    );
   }
 
-  const characters = Array.isArray(input.characters)
-    ? input.characters.slice(0, 8).map((character, index) => {
-        if (!character || typeof character !== 'object') {
-          throw new Error(`Character ${index + 1} is invalid.`);
+  if (
+    description.length > 2000 ||
+    prompt.length > 5000
+  ) {
+    throw new Error(
+      `Scene ${index + 1} contains too much text.`
+    );
+  }
+
+  const dialogue = Array.isArray(scene.dialogue)
+    ? scene.dialogue.map(line => {
+        if (!line || typeof line !== 'object') {
+          throw new Error('Invalid dialogue line.');
+        }
+
+        const character = String(
+          line.character || ''
+        ).trim();
+
+        const text = String(
+          line.text || ''
+        ).trim();
+
+        if (
+          !character ||
+          !text ||
+          character.length > 100 ||
+          text.length > 1000
+        ) {
+          throw new Error(
+            'Dialogue requires a character name and valid text.'
+          );
         }
 
         return {
-          id: character.id || null,
-          name: cleanText(
-            character.name,
-            100,
-            `Character ${index + 1} name`,
-            true
-          ),
-          description: cleanText(
-            character.description,
-            1000,
-            `Character ${index + 1} description`
-          ),
-          appearance: cleanText(
-            character.appearance,
-            1500,
-            `Character ${index + 1} appearance`
-          ),
-          accent: ALLOWED_ACCENTS.includes(character.accent)
-            ? character.accent
-            : accent
+          character,
+          text
         };
       })
     : [];
 
   return {
+    sceneNumber: index + 1,
+    name: String(
+      scene.name || `Scene ${index + 1}`
+    ).trim().slice(0, 150),
+    description,
     prompt,
-    genre,
-    tone,
-    language,
-    style,
-    duration,
-    aspectRatio,
-    accent,
-    characters,
-    includeDialogue: input.includeDialogue !== false,
-    includeNarration: input.includeNarration === true
+    duration: normalizeDuration(scene.duration),
+    dialogue
   };
 }
 
-function buildScriptPrompt(input) {
-  const request = validateScriptRequest(input);
+function validateScript(script) {
+  if (!script || typeof script !== 'object') {
+    throw new Error(
+      'Generated screenplay is invalid.'
+    );
+  }
 
-  const sceneCount = Math.min(
-    MAX_SCENES,
-    Math.max(1, Math.ceil(request.duration / MAX_SCENE_DURATION))
+  if (
+    !Array.isArray(script.scenes) ||
+    script.scenes.length === 0 ||
+    script.scenes.length > MAX_SCENES
+  ) {
+    throw new Error(
+      `A screenplay must contain between 1 and ${MAX_SCENES} scenes.`
+    );
+  }
+
+  const scenes = script.scenes.map(
+    normalizeScene
   );
-
-  const characterInstructions = request.characters.length
-    ? request.characters.map(character => (
-        `- ${character.name}: ${character.description}. ` +
-        `Appearance: ${character.appearance || 'Design consistently from description'}. ` +
-        `Accent: ${character.accent}.`
-      )).join('\n')
-    : 'Create suitable original characters only when the story requires them.';
-
-  return {
-    system: [
-      'You are a professional screenplay writer and film director.',
-      'Create an original, visually coherent short-film screenplay.',
-      'Keep character identities, clothing, facial features, and voices consistent.',
-      'Use clear physical actions that a video-generation model can visualize.',
-      'Write natural dialogue that matches each character.',
-      'Avoid impossible camera movements and contradictory actions.',
-      'Do not add extra scenes beyond the requested scene count.',
-      'Return valid JSON only, without Markdown fences.'
-    ].join(' '),
-
-    user: `
-VIDEO IDEA:
-${request.prompt}
-
-CREATIVE DIRECTION:
-Genre: ${request.genre}
-Tone: ${request.tone}
-Visual style: ${request.style}
-Language: ${request.language}
-Target duration: ${request.duration} seconds
-Aspect ratio: ${request.aspectRatio}
-Default dialogue accent: ${request.accent}
-
-CHARACTERS:
-${characterInstructions}
-
-REQUIREMENTS:
-- Create exactly ${sceneCount} scenes.
-- Keep the total duration close to ${request.duration} seconds.
-- Each scene must be between 1 and ${MAX_SCENE_DURATION} seconds.
-- Give each scene a visual description, camera direction, lighting, and action.
-- Preserve character appearance and identity across every scene.
-- Use dialogue only when it helps the story.
-- ${request.includeDialogue ? 'Include natural spoken dialogue where appropriate.' : 'Do not include spoken dialogue.'}
-- ${request.includeNarration ? 'Include narration where appropriate.' : 'Do not add narration.'}
-- Include audio and environmental sound suggestions.
-- Avoid placing subtitles or written text inside the generated video unless the story requires it.
-
-RETURN THIS JSON STRUCTURE:
-{
-  "title": "Short film title",
-  "logline": "One sentence summary",
-  "genre": "${request.genre}",
-  "tone": "${request.tone}",
-  "duration": ${request.duration},
-  "aspectRatio": "${request.aspectRatio}",
-  "characters": [
-    {
-      "name": "Character name",
-      "description": "Character personality and role",
-      "appearance": "Detailed consistent physical appearance",
-      "voice": {
-        "language": "${request.language}",
-        "accent": "${request.accent}",
-        "voiceDescription": "Voice characteristics"
-      }
-    }
-  ],
-  "scenes": [
-    {
-      "sceneNumber": 1,
-      "duration": 8,
-      "location": "Location",
-      "visualDescription": "What the viewer sees",
-      "action": "What happens",
-      "cameraDirection": "Camera framing and movement",
-      "lighting": "Lighting description",
-      "characters": ["Character name"],
-      "dialogue": [
-        {
-          "character": "Character name",
-          "text": "Spoken words",
-          "delivery": "Emotional delivery"
-        }
-      ],
-      "narration": "",
-      "soundEffects": ["Sound suggestion"],
-      "music": "Music suggestion",
-      "videoPrompt": "Detailed standalone video-generation prompt"
-    }
-  ]
-}
-
-Return JSON only.
-`.trim(),
-
-    request,
-    expectedSceneCount: sceneCount
-  };
-}
-
-function normalizeScript(rawScript, request) {
-  let parsed = rawScript;
-
-  if (typeof rawScript === 'string') {
-    let cleaned = rawScript.trim();
-
-    cleaned = cleaned
-      .replace(/^```(?:json)?\s*/i, '')
-      .replace(/\s*```$/, '');
-
-    try {
-      parsed = JSON.parse(cleaned);
-    } catch {
-      throw new Error('The script provider returned invalid JSON.');
-    }
-  }
-
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('The generated screenplay has an invalid structure.');
-  }
-
-  if (!Array.isArray(parsed.scenes) || !parsed.scenes.length) {
-    throw new Error('The generated screenplay contains no scenes.');
-  }
-
-  if (parsed.scenes.length > MAX_SCENES) {
-    throw new Error(`The screenplay cannot contain more than ${MAX_SCENES} scenes.`);
-  }
-
-  const characters = Array.isArray(parsed.characters)
-    ? parsed.characters
-    : [];
-
-  const scenes = parsed.scenes.map((scene, index) => {
-    if (!scene || typeof scene !== 'object') {
-      throw new Error(`Scene ${index + 1} is invalid.`);
-    }
-
-    const duration = Number(scene.duration);
-
-    if (
-      !Number.isFinite(duration) ||
-      duration <= 0 ||
-      duration > MAX_SCENE_DURATION
-    ) {
-      throw new Error(
-        `Scene ${index + 1} must have a duration between 1 and ${MAX_SCENE_DURATION} seconds.`
-      );
-    }
-
-    const dialogue = Array.isArray(scene.dialogue)
-      ? scene.dialogue.map(line => ({
-          character: cleanText(line.character, 100, 'Dialogue character', true),
-          text: cleanText(line.text, 1000, 'Dialogue text', true),
-          delivery: cleanText(line.delivery, 200, 'Dialogue delivery')
-        }))
-      : [];
-
-    return {
-      sceneNumber: index + 1,
-      duration,
-      location: cleanText(scene.location, 200, 'Scene location'),
-      visualDescription: cleanText(
-        scene.visualDescription,
-        3000,
-        'Scene visual description',
-        true
-      ),
-      action: cleanText(scene.action, 2000, 'Scene action'),
-      cameraDirection: cleanText(
-        scene.cameraDirection,
-        1000,
-        'Camera direction'
-      ),
-      lighting: cleanText(scene.lighting, 500, 'Lighting'),
-      characters: Array.isArray(scene.characters)
-        ? scene.characters.slice(0, 8).map(name =>
-            cleanText(name, 100, 'Scene character')
-          )
-        : [],
-      dialogue,
-      narration: cleanText(scene.narration, 1000, 'Narration'),
-      soundEffects: Array.isArray(scene.soundEffects)
-        ? scene.soundEffects.slice(0, 10).map(sound =>
-            cleanText(sound, 200, 'Sound effect')
-          )
-        : [],
-      music: cleanText(scene.music, 300, 'Music'),
-      videoPrompt: cleanText(
-        scene.videoPrompt || scene.visualDescription,
-        4000,
-        'Video prompt',
-        true
-      )
-    };
-  });
 
   const totalDuration = scenes.reduce(
     (total, scene) => total + scene.duration,
     0
   );
 
-  if (totalDuration > request.duration + 1) {
-    throw new Error('Generated scenes exceed the requested video duration.');
+  if (totalDuration > MAX_TOTAL_DURATION) {
+    throw new Error(
+      `Total screenplay duration cannot exceed ${MAX_TOTAL_DURATION} seconds.`
+    );
   }
 
   return {
-    title: cleanText(parsed.title, 150, 'Screenplay title') || 'Untitled Film',
-    logline: cleanText(parsed.logline, 500, 'Logline'),
-    genre: request.genre,
-    tone: request.tone,
-    duration: request.duration,
-    actualSceneDuration: totalDuration,
-    aspectRatio: request.aspectRatio,
-    characters: characters.slice(0, 8),
+    title: String(
+      script.title || 'Untitled Video'
+    ).trim().slice(0, 150),
+    description: String(
+      script.description || ''
+    ).trim().slice(0, 2000),
+    genre: String(
+      script.genre || 'Cinematic'
+    ).trim().slice(0, 100),
+    totalDuration: Math.round(totalDuration * 100) / 100,
     scenes
   };
 }
 
+// ============================================
+// JSON EXTRACTION
+// ============================================
+
+function parseGeneratedScript(text) {
+  if (typeof text !== 'string' || !text.trim()) {
+    throw new Error(
+      'The screenplay generator returned no content.'
+    );
+  }
+
+  let source = text.trim();
+
+  source = source
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '');
+
+  try {
+    return JSON.parse(source);
+  } catch {
+    throw new Error(
+      'The generated screenplay is not valid JSON. Please try again.'
+    );
+  }
+}
+
+// ============================================
+// GENERATE SCREENPLAY
+// ============================================
+
+async function generateScript({
+  idea,
+  genre = 'Cinematic',
+  targetDuration = 20,
+  sceneCount = 4,
+  characters = [],
+  additionalInstructions = '',
+  signal
+} = {}) {
+  const cleanIdea = validateIdea(idea);
+
+  const duration = Number(targetDuration);
+  const count = Number(sceneCount);
+
+  if (
+    !Number.isFinite(duration) ||
+    duration < 1 ||
+    duration > MAX_TOTAL_DURATION
+  ) {
+    throw new Error(
+      `Target duration must be between 1 and ${MAX_TOTAL_DURATION} seconds.`
+    );
+  }
+
+  if (
+    !Number.isInteger(count) ||
+    count < 1 ||
+    count > MAX_SCENES
+  ) {
+    throw new Error(
+      `Scene count must be between 1 and ${MAX_SCENES}.`
+    );
+  }
+
+  if (
+    !Array.isArray(characters) ||
+    characters.length > 8
+  ) {
+    throw new Error(
+      'A maximum of eight characters is supported.'
+    );
+  }
+
+  const characterDescriptions = characters.map(
+    character => {
+      if (
+        !character ||
+        typeof character !== 'object'
+      ) {
+        throw new Error('Invalid character profile.');
+      }
+
+      return {
+        name: String(character.name || '').trim(),
+        appearance: String(
+          character.appearance || ''
+        ).trim(),
+        gender: String(
+          character.gender || ''
+        ).trim()
+      };
+    }
+  );
+
+  const prompt = `
+STORY IDEA:
+${cleanIdea}
+
+GENRE:
+${String(genre).slice(0, 100)}
+
+TARGET TOTAL DURATION:
+${duration} seconds maximum.
+
+REQUESTED SCENE COUNT:
+${count}
+
+CHARACTER PROFILES:
+${JSON.stringify(characterDescriptions)}
+
+ADDITIONAL INSTRUCTIONS:
+${String(additionalInstructions).slice(0, 2000)}
+
+Create exactly ${count} scenes when possible.
+
+Distribute the duration across the scenes.
+Every scene must be no longer than ${MAX_SCENE_DURATION} seconds.
+The combined duration must not exceed ${duration} seconds.
+
+Return the required JSON screenplay structure.
+`;
+
+  const result = await generateText({
+    system: SYSTEM_PROMPT,
+    prompt,
+    responseFormat: 'json',
+    signal
+  });
+
+  const parsed = parseGeneratedScript(
+    result.text
+  );
+
+  const screenplay = validateScript(parsed);
+
+  if (screenplay.totalDuration > duration) {
+    throw new Error(
+      'Generated screenplay exceeds the requested duration.'
+    );
+  }
+
+  if (screenplay.scenes.length !== count) {
+    throw new Error(
+      'Generated screenplay did not contain the requested number of scenes. Please try again.'
+    );
+  }
+
+  return screenplay;
+}
+
+// ============================================
+// EXPORTS
+// ============================================
+
 module.exports = {
-  validateScriptRequest,
-  buildScriptPrompt,
-  normalizeScript,
-  MAX_SCENES,
-  MAX_SCENE_DURATION,
-  MAX_SCRIPT_LENGTH
+  generateScript,
+  validateScript,
+  validateIdea,
+  parseGeneratedScript
 };
