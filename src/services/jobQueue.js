@@ -1,14 +1,9 @@
 
 'use strict';
 
-const {
-  getTable,
-  TABLES
-} = require('../config/database');
+const { getTable, TABLES } = require('../config/database');
 
-const MAX_ATTEMPTS = 3;
-
-const ALLOWED_JOB_TYPES = [
+const JOB_TYPES = [
   'video',
   'voice',
   'lipsync',
@@ -16,7 +11,7 @@ const ALLOWED_JOB_TYPES = [
   'script'
 ];
 
-const ALLOWED_STATUSES = [
+const JOB_STATUSES = [
   'Queued',
   'Processing',
   'Completed',
@@ -24,22 +19,14 @@ const ALLOWED_STATUSES = [
   'Cancelled'
 ];
 
-// ============================================
-// TABLE
-// ============================================
+const MAX_WORKER_ATTEMPTS = 3;
 
 function getJobsTable() {
   return getTable(TABLES.GENERATION_JOBS);
 }
 
-// ============================================
-// JSON HELPERS
-// ============================================
-
-function parseJson(value, fallback = null) {
-  if (value === null || value === undefined || value === '') {
-    return fallback;
-  }
+function parseJSON(value, fallback = {}) {
+  if (!value) return fallback;
 
   if (typeof value === 'object') {
     return value;
@@ -52,16 +39,6 @@ function parseJson(value, fallback = null) {
   }
 }
 
-function serializeJson(value) {
-  if (value === undefined) return undefined;
-  if (value === null) return '';
-  return JSON.stringify(value);
-}
-
-// ============================================
-// JOB FORMATTER
-// ============================================
-
 function formatJob(record) {
   if (!record) return null;
 
@@ -69,215 +46,204 @@ function formatJob(record) {
 
   return {
     id: record.id,
-
-    userId: fields.UserId || null,
+    name: fields.Name || '',
+    userId: fields.UserId || '',
     projectId: fields.ProjectId || null,
     sceneId: fields.SceneId || null,
-
-    jobType: fields.JobType || null,
-
+    jobType: fields.JobType || '',
     provider: fields.Provider || null,
     providerTaskId: fields.ProviderTaskId || null,
     model: fields.Model || null,
-
+    prompt: fields.Prompt || '',
+    duration: Number(fields.Duration || 0),
+    aspectRatio: fields.AspectRatio || '16:9',
     status: fields.Status || 'Queued',
-    progress: Number(fields.Progress) || 0,
-
-    attempts: Number(fields.WorkerAttempts) || 0,
-
-    payload: parseJson(fields.InputPayload, {}),
-    output: parseJson(fields.OutputPayload, null),
-
+    progress: Number(fields.Progress || 0),
+    workerAttempts: Number(fields.WorkerAttempts || 0),
+    inputPayload: parseJSON(fields.InputPayload),
+    outputPayload: parseJSON(fields.OutputPayload),
     error: fields.Error || null,
-
     storageKey: fields.StorageKey || null,
     videoUrl: fields.VideoUrl || null,
-
     idempotencyKey: fields.IdempotencyKey || null,
-
+    createdAt: fields.CreatedAt || null,
     workerStartedAt: fields.WorkerStartedAt || null,
     workerHeartbeatAt: fields.WorkerHeartbeatAt || null,
-
-    createdAt: fields.CreatedAt || null,
     completedAt: fields.CompletedAt || null
   };
 }
 
-// ============================================
-// VALIDATION
-// ============================================
-
-function validateJobType(jobType) {
-  if (!ALLOWED_JOB_TYPES.includes(jobType)) {
-    throw new Error(`Unsupported job type: ${jobType}`);
+function validateJobInput(input) {
+  if (!input || typeof input !== 'object') {
+    throw new Error('Job input is required.');
   }
-}
 
-function validateStatus(status) {
-  if (!ALLOWED_STATUSES.includes(status)) {
-    throw new Error(`Unsupported job status: ${status}`);
-  }
-}
-
-function validateJobId(jobId) {
-  if (
-    typeof jobId !== 'string' ||
-    !jobId.trim()
-  ) {
-    throw new Error('Job ID is required.');
-  }
-}
-
-// ============================================
-// CREATE JOB
-// ============================================
-
-async function createJob(input = {}) {
-  const {
-    userId,
-    projectId = null,
-    sceneId = null,
-    jobType,
-    provider = null,
-    model = null,
-    payload = {},
-    idempotencyKey = null
-  } = input;
-
-  if (!userId) {
+  if (!input.userId) {
     throw new Error('User ID is required.');
   }
 
-  validateJobType(jobType);
+  if (!JOB_TYPES.includes(input.jobType)) {
+    throw new Error('Unsupported job type.');
+  }
 
+  if (
+    input.duration !== undefined &&
+    (!Number.isFinite(Number(input.duration)) ||
+      Number(input.duration) <= 0)
+  ) {
+    throw new Error('Invalid job duration.');
+  }
+
+  return true;
+}
+
+function buildCreateFields(input) {
   const now = new Date().toISOString();
 
   const fields = {
-    Name: `${jobType}-${Date.now()}`,
-    UserId: String(userId),
-    JobType: jobType,
+    Name: input.name || `${input.jobType} job`,
+    UserId: String(input.userId),
+    JobType: input.jobType,
     Status: 'Queued',
     Progress: 0,
     WorkerAttempts: 0,
-    InputPayload: serializeJson(payload),
+    InputPayload: JSON.stringify(input.inputPayload || {}),
+    OutputPayload: JSON.stringify({}),
     CreatedAt: now
   };
 
-  if (projectId) fields.ProjectId = String(projectId);
-  if (sceneId) fields.SceneId = String(sceneId);
-  if (provider) fields.Provider = provider;
-  if (model) fields.Model = model;
-  if (idempotencyKey) {
-    fields.IdempotencyKey = String(idempotencyKey);
+  if (input.projectId) {
+    fields.ProjectId = String(input.projectId);
   }
 
-  const record = await getJobsTable().create(fields);
+  if (input.sceneId) {
+    fields.SceneId = String(input.sceneId);
+  }
+
+  if (input.provider) {
+    fields.Provider = String(input.provider);
+  }
+
+  if (input.model) {
+    fields.Model = String(input.model);
+  }
+
+  if (input.prompt !== undefined) {
+    fields.Prompt = String(input.prompt);
+  }
+
+  if (input.duration !== undefined) {
+    fields.Duration = Number(input.duration);
+  }
+
+  if (input.aspectRatio) {
+    fields.AspectRatio = String(input.aspectRatio);
+  }
+
+  if (input.idempotencyKey) {
+    fields.IdempotencyKey = String(input.idempotencyKey);
+  }
+
+  return fields;
+}
+
+async function createJob(input) {
+  validateJobInput(input);
+
+  const table = getJobsTable();
+
+  if (input.idempotencyKey) {
+    const existing = await table.select({
+      filterByFormula:
+        `{IdempotencyKey}='${String(input.idempotencyKey).replace(/'/g, "\\'")}'`,
+      maxRecords: 1
+    }).firstPage();
+
+    if (existing.length) {
+      return formatJob(existing[0]);
+    }
+  }
+
+  const record = await table.create(buildCreateFields(input));
 
   return formatJob(record);
 }
 
-// ============================================
-// GET ONE JOB
-// ============================================
-
 async function getJob(jobId) {
-  validateJobId(jobId);
-
-  try {
-    const record = await getJobsTable().find(jobId);
-    return formatJob(record);
-  } catch (error) {
-    if (
-      error.statusCode === 404 ||
-      error.error === 'NOT_FOUND'
-    ) {
-      return null;
-    }
-
-    throw error;
+  if (!jobId) {
+    throw new Error('Job ID is required.');
   }
+
+  const record = await getJobsTable().find(jobId);
+
+  return formatJob(record);
 }
 
-// ============================================
-// UPDATE JOB
-// ============================================
+function buildUpdateFields(updates) {
+  const fields = {};
 
-const UPDATE_FIELD_MAP = {
-  userId: 'UserId',
-  projectId: 'ProjectId',
-  sceneId: 'SceneId',
+  const mapping = {
+    name: 'Name',
+    userId: 'UserId',
+    projectId: 'ProjectId',
+    sceneId: 'SceneId',
+    jobType: 'JobType',
+    provider: 'Provider',
+    providerTaskId: 'ProviderTaskId',
+    model: 'Model',
+    prompt: 'Prompt',
+    duration: 'Duration',
+    aspectRatio: 'AspectRatio',
+    status: 'Status',
+    progress: 'Progress',
+    workerAttempts: 'WorkerAttempts',
+    error: 'Error',
+    storageKey: 'StorageKey',
+    videoUrl: 'VideoUrl',
+    idempotencyKey: 'IdempotencyKey',
+    workerStartedAt: 'WorkerStartedAt',
+    workerHeartbeatAt: 'WorkerHeartbeatAt',
+    completedAt: 'CompletedAt'
+  };
 
-  jobType: 'JobType',
+  for (const [key, field] of Object.entries(mapping)) {
+    if (updates[key] !== undefined) {
+      fields[field] = updates[key] === null ? '' : updates[key];
+    }
+  }
 
-  provider: 'Provider',
-  providerTaskId: 'ProviderTaskId',
-  model: 'Model',
+  if (updates.inputPayload !== undefined) {
+    fields.InputPayload = JSON.stringify(
+      updates.inputPayload || {}
+    );
+  }
 
-  status: 'Status',
-  progress: 'Progress',
+  if (updates.outputPayload !== undefined) {
+    fields.OutputPayload = JSON.stringify(
+      updates.outputPayload || {}
+    );
+  }
 
-  attempts: 'WorkerAttempts',
-
-  error: 'Error',
-
-  storageKey: 'StorageKey',
-  videoUrl: 'VideoUrl',
-
-  workerStartedAt: 'WorkerStartedAt',
-  workerHeartbeatAt: 'WorkerHeartbeatAt',
-
-  completedAt: 'CompletedAt'
-};
+  return fields;
+}
 
 async function updateJob(jobId, updates = {}) {
-  validateJobId(jobId);
+  if (!jobId) {
+    throw new Error('Job ID is required.');
+  }
 
   if (!updates || typeof updates !== 'object') {
     throw new Error('Job updates must be an object.');
   }
 
-  const fields = {};
-
-  for (const [key, airtableField] of Object.entries(UPDATE_FIELD_MAP)) {
-    if (Object.prototype.hasOwnProperty.call(updates, key)) {
-      fields[airtableField] = updates[key] ?? '';
-    }
-  }
-
-  if (Object.prototype.hasOwnProperty.call(updates, 'payload')) {
-    fields.InputPayload = serializeJson(updates.payload);
-  }
-
-  if (Object.prototype.hasOwnProperty.call(updates, 'output')) {
-    fields.OutputPayload = serializeJson(updates.output);
-  }
-
-  if (Object.prototype.hasOwnProperty.call(updates, 'idempotencyKey')) {
-    fields.IdempotencyKey = updates.idempotencyKey || '';
-  }
-
-  if (Object.prototype.hasOwnProperty.call(updates, 'status')) {
-    validateStatus(updates.status);
-
-    if (
-      updates.status === 'Completed' &&
-      !Object.prototype.hasOwnProperty.call(updates, 'completedAt')
-    ) {
-      fields.CompletedAt = new Date().toISOString();
-    }
-  }
-
   if (
-    Object.prototype.hasOwnProperty.call(updates, 'progress')
+    updates.status &&
+    !JOB_STATUSES.includes(updates.status)
   ) {
-    const progress = Number(updates.progress);
-
-    if (!Number.isFinite(progress) || progress < 0 || progress > 100) {
-      throw new Error('Job progress must be between 0 and 100.');
-    }
-
-    fields.Progress = progress;
+    throw new Error('Invalid job status.');
   }
+
+  const fields = buildUpdateFields(updates);
 
   if (Object.keys(fields).length === 0) {
     return getJob(jobId);
@@ -288,35 +254,25 @@ async function updateJob(jobId, updates = {}) {
   return formatJob(record);
 }
 
-// ============================================
-// GET QUEUED JOBS
-// ============================================
-
 async function getQueuedJobs(limit = 10) {
-  const maxRecords = Math.min(
-    100,
-    Math.max(1, Math.floor(Number(limit) || 10))
+  const safeLimit = Math.max(
+    1,
+    Math.min(Number(limit) || 10, 100)
   );
 
-  const records = await getJobsTable()
-    .select({
-      filterByFormula: "{Status}='Queued'",
-      maxRecords,
-      sort: [
-        {
-          field: 'CreatedAt',
-          direction: 'asc'
-        }
-      ]
-    })
-    .all();
+  const records = await getJobsTable().select({
+    filterByFormula: `{Status}='Queued'`,
+    sort: [
+      {
+        field: 'CreatedAt',
+        direction: 'asc'
+      }
+    ],
+    maxRecords: safeLimit
+  }).firstPage();
 
   return records.map(formatJob);
 }
-
-// ============================================
-// INCREMENT ATTEMPT
-// ============================================
 
 async function incrementAttempt(jobId) {
   const job = await getJob(jobId);
@@ -329,31 +285,41 @@ async function incrementAttempt(jobId) {
     throw new Error('Only queued jobs can be started.');
   }
 
-  if (job.attempts >= MAX_ATTEMPTS) {
-    const error = new Error(
-      'Maximum job attempts reached.'
-    );
+  if (job.workerAttempts >= MAX_WORKER_ATTEMPTS) {
+    await updateJob(jobId, {
+      status: 'Failed',
+      error: 'Maximum worker attempts exceeded.'
+    });
 
-    error.statusCode = 409;
-    throw error;
+    throw new Error('Maximum worker attempts exceeded.');
   }
 
   const now = new Date().toISOString();
 
-  const updated = await updateJob(jobId, {
+  return updateJob(jobId, {
     status: 'Processing',
-    attempts: job.attempts + 1,
+    progress: Math.max(job.progress, 1),
+    workerAttempts: job.workerAttempts + 1,
     workerStartedAt: now,
     workerHeartbeatAt: now,
     error: null
   });
-
-  return updated;
 }
 
-// ============================================
-// RETRY FAILED JOB
-// ============================================
+async function heartbeat(jobId, progress) {
+  const updates = {
+    workerHeartbeatAt: new Date().toISOString()
+  };
+
+  if (progress !== undefined) {
+    updates.progress = Math.max(
+      0,
+      Math.min(99, Number(progress) || 0)
+    );
+  }
+
+  return updateJob(jobId, updates);
+}
 
 async function retryJob(jobId) {
   const job = await getJob(jobId);
@@ -366,42 +332,38 @@ async function retryJob(jobId) {
     throw new Error('Only failed jobs can be retried.');
   }
 
-  if (job.attempts >= MAX_ATTEMPTS) {
-    throw new Error('Maximum job attempts reached.');
+  if (job.workerAttempts >= MAX_WORKER_ATTEMPTS) {
+    throw new Error('Maximum retry attempts reached.');
   }
 
-  const updated = await updateJob(jobId, {
+  return updateJob(jobId, {
     status: 'Queued',
     progress: 0,
-    error: null,
     providerTaskId: null,
+    error: null,
     workerStartedAt: null,
     workerHeartbeatAt: null,
-    completedAt: null
+    completedAt: null,
+    outputPayload: {}
   });
-
-  return updated;
 }
 
-// ============================================
-// CANCEL JOB
-// ============================================
-
-async function cancelJob(jobId) {
+async function cancelJob(jobId, userId) {
   const job = await getJob(jobId);
 
   if (!job) {
     throw new Error('Job not found.');
   }
 
+  if (userId && job.userId !== String(userId)) {
+    throw new Error('You cannot cancel this job.');
+  }
+
   if (
     job.status === 'Completed' ||
-    job.status === 'Failed' ||
     job.status === 'Cancelled'
   ) {
-    throw new Error(
-      `Cannot cancel a job with status ${job.status}.`
-    );
+    throw new Error('This job cannot be cancelled.');
   }
 
   return updateJob(jobId, {
@@ -410,23 +372,17 @@ async function cancelJob(jobId) {
   });
 }
 
-// ============================================
-// EXPORTS
-// ============================================
-
 module.exports = {
-  MAX_ATTEMPTS,
-  ALLOWED_JOB_TYPES,
-  ALLOWED_STATUSES,
-
-  formatJob,
-
+  JOB_TYPES,
+  JOB_STATUSES,
+  MAX_WORKER_ATTEMPTS,
   createJob,
   getJob,
   updateJob,
   getQueuedJobs,
-
   incrementAttempt,
+  heartbeat,
   retryJob,
-  cancelJob
+  cancelJob,
+  formatJob
 };
