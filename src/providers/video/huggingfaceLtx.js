@@ -3,22 +3,11 @@
 
 const env = require('../../config/env');
 
-const DEFAULT_TIMEOUT_MS = 180000;
-
-function getEndpoint() {
-  const endpoint = env.HF_VIDEO_SPACE_URL;
-
-  if (!endpoint) {
-    throw new Error('HF_VIDEO_SPACE_URL is not configured.');
-  }
-
-  return endpoint.replace(/\/+$/, '');
-}
+const BASE_URL = (env.HF_VIDEO_SPACE_URL || '').replace(/\/+$/, '');
 
 function getHeaders() {
   const headers = {
-    'Content-Type': 'application/json',
-    Accept: 'application/json'
+    'Content-Type': 'application/json'
   };
 
   if (env.HF_TOKEN) {
@@ -28,29 +17,35 @@ function getHeaders() {
   return headers;
 }
 
-async function readJson(response) {
-  const text = await response.text();
+async function request(url, options = {}) {
+  const controller = new AbortController();
 
-  let data;
+  const timeout = setTimeout(
+    () => controller.abort(),
+    env.PROVIDER_TIMEOUT_MS
+  );
 
   try {
-    data = text ? JSON.parse(text) : {};
-  } catch {
-    throw new Error('Hugging Face returned an invalid response.');
-  }
+    const response = await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
 
-  if (!response.ok) {
-    throw new Error(
-      data.error ||
-      data.message ||
-      `Hugging Face request failed: HTTP ${response.status}`
-    );
-  }
+    const data = await response.json().catch(() => ({}));
 
-  return data;
+    if (!response.ok) {
+      throw new Error(
+        data.error || data.message || `Video provider returned HTTP ${response.status}.`
+      );
+    }
+
+    return data;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
-function normalizeResult(data) {
+function normalizeTask(data) {
   const taskId =
     data.taskId ||
     data.task_id ||
@@ -58,88 +53,60 @@ function normalizeResult(data) {
     data.event_id;
 
   if (!taskId) {
-    throw new Error(
-      'Hugging Face did not return a task ID.'
-    );
+    throw new Error('Hugging Face provider returned no task ID.');
   }
 
   return {
-    success: true,
-    pending: true,
     taskId: String(taskId),
-    provider: 'huggingface-ltx',
-    status: data.status || 'Processing',
-    progress: Number(data.progress) || 0,
-    output: data
+    status: data.status || 'pending',
+    progress: data.progress || 0
   };
 }
 
-async function submitVideo(input = {}) {
-  if (!input.prompt) {
-    throw new Error('Video prompt is required.');
+async function submitVideo(input) {
+  if (!BASE_URL) {
+    throw new Error('HF_VIDEO_SPACE_URL is not configured.');
   }
 
-  const controller = new AbortController();
+  const data = await request(`${BASE_URL}/generate`, {
+    method: 'POST',
+    headers: getHeaders(),
+    body: JSON.stringify({
+      prompt: input.prompt,
+      negative_prompt: input.negativePrompt || '',
+      duration: input.duration,
+      aspect_ratio: input.aspectRatio || '16:9',
+      model: input.model || 'ltx-video',
+      seed: input.seed
+    })
+  });
 
-  const timeout = setTimeout(
-    () => controller.abort(),
-    Number(env.PROVIDER_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS
-  );
-
-  try {
-    const response = await fetch(
-      `${getEndpoint()}/generate`,
-      {
-        method: 'POST',
-        headers: getHeaders(),
-        signal: controller.signal,
-        body: JSON.stringify({
-          prompt: input.prompt,
-          negative_prompt: input.negativePrompt || '',
-          duration: input.duration,
-          aspect_ratio: input.aspectRatio || '16:9',
-          model: input.model || 'ltx-video',
-          seed: input.seed
-        })
-      }
-    );
-
-    const data = await readJson(response);
-
-    return normalizeResult(data);
-  } catch (error) {
-    if (error.name === 'AbortError') {
-      throw new Error('Hugging Face video request timed out.');
-    }
-
-    throw error;
-  } finally {
-    clearTimeout(timeout);
-  }
+  return normalizeTask(data);
 }
 
 async function getTaskStatus(taskId) {
-  if (!taskId) {
-    throw new Error('Provider task ID is required.');
+  if (!BASE_URL || !taskId) {
+    throw new Error('Hugging Face endpoint and task ID are required.');
   }
 
-  const response = await fetch(
-    `${getEndpoint()}/status/${encodeURIComponent(taskId)}`,
+  const data = await request(
+    `${BASE_URL}/status/${encodeURIComponent(taskId)}`,
     {
       method: 'GET',
       headers: getHeaders()
     }
   );
 
-  const data = await readJson(response);
-
   return {
-    success: true,
-    taskId,
-    status: data.status || 'Processing',
-    progress: Number(data.progress) || 0,
-    videoUrl: data.videoUrl || data.video_url || null,
-    output: data
+    ...data,
+    status: data.status || data.state || 'pending',
+    outputUrl:
+      data.outputUrl ||
+      data.videoUrl ||
+      data.url ||
+      (typeof data.output === 'string' ? data.output : null),
+    videoBase64: data.videoBase64 || null,
+    contentType: data.contentType || 'video/mp4'
   };
 }
 
