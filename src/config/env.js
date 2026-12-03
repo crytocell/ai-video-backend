@@ -3,16 +3,8 @@
 
 require('dotenv').config();
 
-// ============================================
-// HELPERS
-// ============================================
-
 function getString(name, fallback = '') {
-  const value = process.env[name];
-
-  return value === undefined || value === null
-    ? fallback
-    : String(value).trim();
+  return process.env[name] || fallback;
 }
 
 function getNumber(name, fallback) {
@@ -26,77 +18,111 @@ function getNumber(name, fallback) {
 function getBoolean(name, fallback = false) {
   const value = process.env[name];
 
-  if (value === undefined || value === null || value === '') {
-    return fallback;
-  }
+  if (value === undefined) return fallback;
 
-  return ['true', '1', 'yes', 'on'].includes(
-    String(value).toLowerCase()
-  );
+  return value.toLowerCase() === 'true';
 }
 
-// ============================================
-// ENVIRONMENT
-// ============================================
+const env = Object.freeze({
+  // ==========================================
+  // APPLICATION
+  // ==========================================
 
-const env = {
   NODE_ENV: getString('NODE_ENV', 'development'),
-  PORT: getNumber('PORT', 7700),
+  PORT: getNumber('PORT', 3000),
+  APP_URL: getString('APP_URL'),
 
-  // Airtable
+  // ==========================================
+  // AIRTABLE
+  // ==========================================
+
   AIRTABLE_API_KEY: getString('AIRTABLE_API_KEY'),
   AIRTABLE_BASE_ID: getString('AIRTABLE_BASE_ID'),
 
-  // Authentication
+  // ==========================================
+  // AUTHENTICATION
+  // ==========================================
+
   JWT_SECRET: getString('JWT_SECRET'),
   JWT_EXPIRES_IN: getString('JWT_EXPIRES_IN', '7d'),
 
-  // Worker authentication
+  // ==========================================
+  // WORKER SECURITY
+  // ==========================================
+
   WORKER_SECRET: getString('WORKER_SECRET'),
 
-  // Netlify media storage
+  // ==========================================
+  // NETLIFY STORAGE
+  // ==========================================
+
   NETLIFY_SITE_ID: getString('NETLIFY_SITE_ID'),
   NETLIFY_AUTH_TOKEN: getString('NETLIFY_AUTH_TOKEN'),
 
-  // Text generation worker
+  // ==========================================
+  // TEXT GENERATION
+  // ==========================================
+
   TEXT_WORKER_URL: getString('TEXT_WORKER_URL'),
   TEXT_WORKER_TIMEOUT_MS: getNumber(
     'TEXT_WORKER_TIMEOUT_MS',
-    120000
+    60000
   ),
 
-  // Video generation
+  // ==========================================
+  // HUGGING FACE VIDEO
+  // ==========================================
+
   HF_GPU_ENABLED: getBoolean('HF_GPU_ENABLED', false),
   HF_TOKEN: getString('HF_TOKEN'),
+
   HF_VIDEO_SPACE_URL: getString(
     'HF_VIDEO_SPACE_URL',
     'https://lightricks-ltx-video-distilled.hf.space'
   ),
 
-  // Optional external GPU worker
+  // ==========================================
+  // VIDEO WORKERS
+  // ==========================================
+
   LIGHTNING_WORKER_URL: getString('LIGHTNING_WORKER_URL'),
 
-  // Voice generation
+  // ==========================================
+  // VOICE WORKER
+  // ==========================================
+
   PIPER_WORKER_URL: getString('PIPER_WORKER_URL'),
 
-  // Lip-sync generation
+  // ==========================================
+  // LIP-SYNC WORKER
+  // ==========================================
+
   LIPSYNC_WORKER_URL: getString('LIPSYNC_WORKER_URL'),
 
-  // Video rendering
+  // ==========================================
+  // RENDER WORKER
+  // ==========================================
+
   RENDER_WORKER_URL: getString('RENDER_WORKER_URL'),
 
-  // Request timeouts
+  // ==========================================
+  // TIMEOUTS
+  // ==========================================
+
   PROVIDER_TIMEOUT_MS: getNumber(
     'PROVIDER_TIMEOUT_MS',
-    300000
+    180000
   ),
 
   RENDER_TIMEOUT_MS: getNumber(
     'RENDER_TIMEOUT_MS',
-    600000
+    30000
   ),
 
-  // Upload limits
+  // ==========================================
+  // FILE LIMITS
+  // ==========================================
+
   MAX_IMAGE_SIZE: getNumber(
     'MAX_IMAGE_SIZE',
     8 * 1024 * 1024
@@ -112,59 +138,25 @@ const env = {
     100 * 1024 * 1024
   ),
 
-  // Project limits
+  // ==========================================
+  // VIDEO LIMITS
+  // ==========================================
+
   MAX_VIDEO_DURATION: 30,
   MAX_SCENE_DURATION: 8.5,
 
-  // Supported voice settings
-  SUPPORTED_LANGUAGES: ['English'],
-  SUPPORTED_ACCENTS: ['American', 'British']
-};
+  // ==========================================
+  // VOICE OPTIONS
+  // ==========================================
 
-// ============================================
-// VALIDATION
-// ============================================
+  SUPPORTED_LANGUAGES: Object.freeze([
+    'English'
+  ]),
 
-function validateEnvironment(options = {}) {
-  const required = [];
-
-  if (options.database) {
-    if (!env.AIRTABLE_API_KEY) {
-      required.push('AIRTABLE_API_KEY');
-    }
-
-    if (!env.AIRTABLE_BASE_ID) {
-      required.push('AIRTABLE_BASE_ID');
-    }
-  }
-
-  if (options.authentication) {
-    if (!env.JWT_SECRET || env.JWT_SECRET.length < 32) {
-      required.push('JWT_SECRET (minimum 32 characters)');
-    }
-  }
-
-  if (options.worker) {
-    if (!env.WORKER_SECRET || env.WORKER_SECRET.length < 32) {
-      required.push('WORKER_SECRET (minimum 32 characters)');
-    }
-  }
-
-  if (required.length) {
-    const error = new Error(
-      `Missing or invalid environment variables: ${required.join(', ')}`
-    );
-
-    error.statusCode = 500;
-    throw error;
-  }
-
-  return true;
-}
-
-// ============================================
-// EXPORTS
-// ============================================
+  SUPPORTED_ACCENTS: Object.freeze([
+    'American',
+    'British'
+  ])
+});
 
 module.exports = env;
-module.exports.validateEnvironment = validateEnvironment;
