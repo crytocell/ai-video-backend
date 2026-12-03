@@ -6,9 +6,12 @@ const mediaService = require('../services/mediaService');
 const assetService = require('../services/assetService');
 
 const {
-  getRenderStatus,
-  downloadRenderOutput
+  getRenderStatus
 } = require('../services/videoRendering');
+
+const {
+  downloadRenderOutput
+} = require('../providers/video/renderWorker');
 
 const {
   withLock
@@ -18,15 +21,24 @@ function normalizeStatus(value) {
   const status = String(value || '').toLowerCase();
 
   if (
-    ['completed', 'complete', 'succeeded', 'success', 'finished']
-      .includes(status)
+    [
+      'completed',
+      'complete',
+      'succeeded',
+      'success',
+      'finished'
+    ].includes(status)
   ) {
     return 'Completed';
   }
 
   if (
-    ['failed', 'error', 'cancelled', 'canceled']
-      .includes(status)
+    [
+      'failed',
+      'error',
+      'cancelled',
+      'canceled'
+    ].includes(status)
   ) {
     return 'Failed';
   }
@@ -40,7 +52,11 @@ function getOutputUrl(status = {}) {
     status.videoUrl ||
     status.downloadUrl ||
     status.url ||
-    (typeof status.output === 'string' ? status.output : null)
+    (
+      typeof status.output === 'string'
+        ? status.output
+        : null
+    )
   );
 }
 
@@ -70,8 +86,7 @@ async function saveCompletedRender(job, status = {}) {
 
   const assetName = `Rendered video ${job.id}`;
 
-  // Recovery path: reuse the file if an earlier attempt
-  // saved it but failed before completing asset registration.
+  // Reuse an already saved file after a partial failure.
   let saved = await getSavedRender(job);
 
   if (!saved || !saved.buffer) {
@@ -108,8 +123,7 @@ async function saveCompletedRender(job, status = {}) {
       buffer
     });
 
-    // Persist the storage key immediately so a later retry
-    // can recover the already-saved file.
+    // Persist the key before attempting asset registration.
     await jobQueue.updateJob(job.id, {
       storageKey: saved.key,
       workerHeartbeatAt: new Date().toISOString()
@@ -118,8 +132,7 @@ async function saveCompletedRender(job, status = {}) {
     job.storageKey = saved.key;
   }
 
-  // Reuse the asset if registration succeeded in an earlier
-  // attempt but the final job update did not.
+  // Find an existing asset before creating another one.
   let asset = await assetService.findGeneratedAsset({
     jobId: job.id,
     type: 'video',
