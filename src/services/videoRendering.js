@@ -1,9 +1,11 @@
 
+'use strict';
+
 const renderWorker = require('../providers/video/renderWorker');
 
-const MAX_TOTAL_DURATION = 30;
 const MAX_SCENES = 10;
-const MAX_AUDIO_TRACKS = 100;
+const MAX_TOTAL_DURATION = 30;
+const MAX_SCENE_DURATION = 8.5;
 
 const ALLOWED_ASPECT_RATIOS = [
   '16:9',
@@ -11,182 +13,253 @@ const ALLOWED_ASPECT_RATIOS = [
   '1:1'
 ];
 
-const ALLOWED_VIDEO_FORMATS = [
-  'mp4'
-];
+const ALLOWED_FORMATS = ['mp4'];
 
-function requiredString(value, field, maxLength = 200) {
-  if (typeof value !== 'string' || !value.trim()) {
-    throw new Error(`${field} is required.`);
-  }
+// ============================================
+// HELPERS
+// ============================================
 
-  const result = value.trim();
-
-  if (result.length > maxLength) {
-    throw new Error(`${field} is too long.`);
-  }
-
-  return result;
+function getStorageKey(item) {
+  return (
+    item.storageKey ||
+    item.videoStorageKey ||
+    item.videoKey ||
+    item.outputStorageKey ||
+    null
+  );
 }
 
-function validateStorageKey(value, field) {
-  const key = requiredString(value, field, 500);
+function getSceneDuration(scene) {
+  return Number(
+    scene.duration ??
+    scene.Duration ??
+    0
+  );
+}
 
-  // Storage keys are identifiers, not paths or URLs.
+function getSceneNumber(scene, index) {
+  return Number(
+    scene.sceneNumber ??
+    scene.number ??
+    scene.SceneNumber ??
+    index + 1
+  );
+}
+
+function validateStorageKey(key, label) {
   if (
+    typeof key !== 'string' ||
+    !key.trim() ||
     key.startsWith('/') ||
-    key.includes('..') ||
-    key.includes('\\') ||
-    key.includes('://')
+    key.includes('..')
   ) {
-    throw new Error(`${field} is invalid.`);
+    throw new Error(
+      `${label} must contain a valid storage key.`
+    );
   }
-
-  return key;
 }
 
-function normalizeScene(scene, index) {
+function validateScene(scene, index) {
   if (!scene || typeof scene !== 'object') {
-    throw new Error(`Scene ${index + 1} is invalid.`);
+    throw new Error(
+      `Scene ${index + 1} is invalid.`
+    );
   }
 
-  const duration = Number(scene.duration);
+  const duration = getSceneDuration(scene);
 
   if (
     !Number.isFinite(duration) ||
     duration <= 0 ||
-    duration > 30
+    duration > MAX_SCENE_DURATION
   ) {
-    throw new Error(`Scene ${index + 1} has an invalid duration.`);
+    throw new Error(
+      `Scene ${index + 1} must be between 0 and ${MAX_SCENE_DURATION} seconds.`
+    );
+  }
+
+  const videoStorageKey = getStorageKey(scene);
+
+  validateStorageKey(
+    videoStorageKey,
+    `Scene ${index + 1} video`
+  );
+
+  const audioTracks = scene.audioTracks || [];
+
+  if (!Array.isArray(audioTracks)) {
+    throw new Error(
+      `Scene ${index + 1} audioTracks must be an array.`
+    );
+  }
+
+  for (let i = 0; i < audioTracks.length; i += 1) {
+    const track = audioTracks[i];
+
+    if (!track || typeof track !== 'object') {
+      throw new Error(
+        `Scene ${index + 1} audio track ${i + 1} is invalid.`
+      );
+    }
+
+    const audioKey =
+      track.storageKey ||
+      track.audioStorageKey ||
+      track.key;
+
+    validateStorageKey(
+      audioKey,
+      `Scene ${index + 1} audio track ${i + 1}`
+    );
   }
 
   return {
-    sceneId: requiredString(
-      String(scene.sceneId || ''),
-      `Scene ${index + 1} ID`
-    ),
-    storageKey: validateStorageKey(
-      scene.storageKey,
-      `Scene ${index + 1} storage key`
-    ),
+    ...scene,
+    sceneNumber: getSceneNumber(scene, index),
     duration,
-    order: index + 1
+    videoStorageKey,
+    audioTracks
   };
 }
 
-function normalizeAudioTrack(track, index) {
-  if (!track || typeof track !== 'object') {
-    throw new Error(`Audio track ${index + 1} is invalid.`);
+// ============================================
+// BUILD RENDER SPECIFICATION
+// ============================================
+
+function buildRenderSpecification(payload) {
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('Render payload is required.');
   }
 
-  const startTime = Number(track.startTime || 0);
-  const volume = Number(track.volume ?? 1);
+  const scenes = payload.scenes;
 
-  if (!Number.isFinite(startTime) || startTime < 0) {
-    throw new Error(`Audio track ${index + 1} has an invalid start time.`);
+  if (!Array.isArray(scenes) || scenes.length === 0) {
+    throw new Error(
+      'At least one video scene is required.'
+    );
   }
 
-  if (!Number.isFinite(volume) || volume < 0 || volume > 2) {
-    throw new Error(`Audio track ${index + 1} has an invalid volume.`);
+  if (scenes.length > MAX_SCENES) {
+    throw new Error(
+      `A render cannot contain more than ${MAX_SCENES} scenes.`
+    );
   }
 
-  const type = track.type || 'dialogue';
+  const normalizedScenes = scenes.map(
+    validateScene
+  );
 
-  if (!['dialogue', 'music', 'sound_effect'].includes(type)) {
-    throw new Error(`Audio track ${index + 1} has an unsupported type.`);
-  }
-
-  return {
-    trackId: String(track.trackId || `audio-${index + 1}`),
-    storageKey: validateStorageKey(
-      track.storageKey,
-      `Audio track ${index + 1} storage key`
-    ),
-    type,
-    startTime,
-    volume
-  };
-}
-
-function buildRenderSpecification(input) {
-  if (!input || typeof input !== 'object') {
-    throw new Error('Render settings are required.');
-  }
-
-  if (!Array.isArray(input.scenes) || !input.scenes.length) {
-    throw new Error('At least one video scene is required.');
-  }
-
-  if (input.scenes.length > MAX_SCENES) {
-    throw new Error(`A maximum of ${MAX_SCENES} scenes is supported.`);
-  }
-
-  const scenes = input.scenes.map(normalizeScene);
-
-  const totalDuration = scenes.reduce(
+  const totalDuration = normalizedScenes.reduce(
     (total, scene) => total + scene.duration,
     0
   );
 
   if (totalDuration > MAX_TOTAL_DURATION) {
-    throw new Error('The finished video cannot exceed 30 seconds.');
+    throw new Error(
+      `Final video cannot exceed ${MAX_TOTAL_DURATION} seconds.`
+    );
   }
 
-  const aspectRatio = input.aspectRatio || '16:9';
+  const aspectRatio =
+    payload.aspectRatio ||
+    payload.AspectRatio ||
+    '16:9';
 
   if (!ALLOWED_ASPECT_RATIOS.includes(aspectRatio)) {
     throw new Error('Unsupported video aspect ratio.');
   }
 
-  const audioTracks = input.audioTracks || [];
+  const format = String(
+    payload.format || 'mp4'
+  ).toLowerCase();
 
-  if (!Array.isArray(audioTracks) || audioTracks.length > MAX_AUDIO_TRACKS) {
-    throw new Error('Invalid audio track list.');
-  }
-
-  const normalizedAudio = audioTracks.map(normalizeAudioTrack);
-
-  for (const track of normalizedAudio) {
-    if (track.startTime >= totalDuration) {
-      throw new Error('An audio track starts after the video ends.');
-    }
-  }
-
-  const format = input.format || 'mp4';
-
-  if (!ALLOWED_VIDEO_FORMATS.includes(format)) {
-    throw new Error('Unsupported output format.');
+  if (!ALLOWED_FORMATS.includes(format)) {
+    throw new Error('Only MP4 output is supported.');
   }
 
   return {
-    projectId: requiredString(input.projectId, 'Project ID'),
-    userId: requiredString(input.userId, 'User ID'),
-    scenes,
-    audioTracks: normalizedAudio,
-    aspectRatio,
+    projectId: payload.projectId || null,
+    userId: payload.userId || null,
+
     format,
+    aspectRatio,
     totalDuration,
+
+    resolution: payload.resolution || '1080p',
+
+    scenes: normalizedScenes.map((scene) => ({
+      sceneNumber: scene.sceneNumber,
+      duration: scene.duration,
+
+      videoStorageKey: scene.videoStorageKey,
+
+      audioTracks: scene.audioTracks.map((track) => ({
+        storageKey:
+          track.storageKey ||
+          track.audioStorageKey ||
+          track.key,
+
+        startTime: Number(track.startTime) || 0,
+        duration: Number(track.duration) || null,
+        volume: Number.isFinite(Number(track.volume))
+          ? Number(track.volume)
+          : 1
+      })),
+
+      transition: scene.transition || 'cut'
+    })),
+
+    backgroundMusic: payload.backgroundMusic || null,
+
     options: {
-      subtitles: input.subtitles === true,
-      transition: input.transition || 'cut',
-      resolution: input.resolution || '720p'
+      subtitles: Boolean(payload.subtitles),
+      normalizeAudio: payload.normalizeAudio !== false,
+      removeSilence: Boolean(payload.removeSilence),
+      ...payload.options
     }
   };
 }
 
-async function createRenderJob(input) {
-  const specification = buildRenderSpecification(input);
+// ============================================
+// CREATE RENDER JOB
+// ============================================
 
-  const result = await renderWorker.submitRender(specification);
+async function createRenderJob(payload) {
+  const specification =
+    buildRenderSpecification(payload);
 
-  if (!result || !result.taskId) {
-    throw new Error('Render worker did not return a task ID.');
+  const result = await renderWorker.submitRender(
+    specification
+  );
+
+  if (!result || result.success === false) {
+    throw new Error(
+      result?.error ||
+      result?.message ||
+      'Unable to submit video render.'
+    );
+  }
+
+  const taskId =
+    result.taskId ||
+    result.providerTaskId;
+
+  if (!taskId) {
+    throw new Error(
+      'Render provider did not return a task ID.'
+    );
   }
 
   return {
     success: true,
-    status: result.status || 'Queued',
-    taskId: result.taskId,
+    pending: true,
+    status: result.status || 'queued',
+
+    taskId: String(taskId),
+    providerTaskId: String(taskId),
+
+    provider: result.provider || 'render-worker',
+
     projectId: specification.projectId,
     totalDuration: specification.totalDuration,
     format: specification.format,
@@ -194,11 +267,21 @@ async function createRenderJob(input) {
   };
 }
 
-async function getRenderStatus(taskId) {
-  const id = requiredString(taskId, 'Render task ID');
+// ============================================
+// GET RENDER STATUS
+// ============================================
 
-  return renderWorker.getRenderStatus(id);
+async function getRenderStatus(taskId) {
+  if (!taskId) {
+    throw new Error('Render task ID is required.');
+  }
+
+  return renderWorker.getRenderStatus(taskId);
 }
+
+// ============================================
+// EXPORTS
+// ============================================
 
 module.exports = {
   buildRenderSpecification,
