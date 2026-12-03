@@ -1,116 +1,250 @@
 
-const lipSyncProvider = require('../providers/lipsync/lipsyncProvider');
+'use strict';
 
-const MAX_AUDIO_SIZE = 20 * 1024 * 1024;
-const MAX_VIDEO_SIZE = 100 * 1024 * 1024;
+const env = require('../config/env');
 
-function validateMedia(media, name, maxSize) {
-  if (!media || !Buffer.isBuffer(media.buffer)) {
-    throw new Error(`${name} must contain a media buffer.`);
+const DEFAULT_TIMEOUT = 900000;
+const MAX_DIALOGUE_LINES = 100;
+const MAX_TEXT_LENGTH = 3000;
+
+// ============================================
+// CONFIGURATION
+// ============================================
+
+function getWorkerUrl() {
+  const url = String(
+    env.LIPSYNC_WORKER_URL || ''
+  ).trim();
+
+  if (!url) {
+    throw new Error(
+      'Lip-sync worker is not configured.'
+    );
   }
 
-  if (!media.buffer.length || media.buffer.length > maxSize) {
-    throw new Error(`${name} is empty or exceeds the size limit.`);
+  let parsed;
+
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(
+      'Lip-sync worker URL is invalid.'
+    );
   }
 
-  if (!media.contentType) {
-    throw new Error(`${name} content type is required.`);
+  const local = [
+    'localhost',
+    '127.0.0.1',
+    '::1'
+  ].includes(parsed.hostname);
+
+  if (
+    parsed.protocol !== 'https:' &&
+    !(local && parsed.protocol === 'http:')
+  ) {
+    throw new Error(
+      'Lip-sync worker must use HTTPS outside localhost.'
+    );
   }
+
+  return url.replace(/\/+$/, '');
 }
 
-function validateAudio(audio) {
-  validateMedia(audio, 'Audio', MAX_AUDIO_SIZE);
+function getTimeout() {
+  const configured = Number(env.RENDER_TIMEOUT_MS);
 
-  if (!['audio/wav', 'audio/mpeg'].includes(audio.contentType)) {
-    throw new Error('Audio must be WAV or MP3.');
-  }
+  return Number.isFinite(configured) && configured > 0
+    ? configured
+    : DEFAULT_TIMEOUT;
 }
 
-function validateVideo(video) {
-  validateMedia(video, 'Video', MAX_VIDEO_SIZE);
+// ============================================
+// INPUT VALIDATION
+// ============================================
 
-  if (!['video/mp4', 'video/webm'].includes(video.contentType)) {
-    throw new Error('Video must be MP4 or WebM.');
-  }
-}
-
-async function synchronizeDialogue(input) {
-  if (!input || !input.audio || !input.video) {
-    throw new Error('Both audio and video are required.');
-  }
-
-  validateAudio(input.audio);
-  validateVideo(input.video);
-
-  const characterId = String(input.characterId || '').trim();
-
-  if (!characterId) {
-    throw new Error('Character ID is required.');
+function validateInput({
+  videoUrl,
+  audioUrl,
+  dialogue,
+  characterId
+}) {
+  if (
+    typeof videoUrl !== 'string' ||
+    !videoUrl.trim()
+  ) {
+    throw new Error('A video URL is required.');
   }
 
-  const result = await lipSyncProvider.synchronize({
-    audio: input.audio.buffer,
-    audioContentType: input.audio.contentType,
-    video: input.video.buffer,
-    videoContentType: input.video.contentType,
-    characterId,
-    options: {
-      enhanceFace: input.enhanceFace !== false,
-      preserveIdentity: true
+  if (
+    typeof audioUrl !== 'string' ||
+    !audioUrl.trim()
+  ) {
+    throw new Error('An audio URL is required.');
+  }
+
+  if (
+    typeof characterId !== 'string' ||
+    !characterId.trim()
+  ) {
+    throw new Error('A character ID is required.');
+  }
+
+  if (
+    !Array.isArray(dialogue) ||
+    dialogue.length === 0 ||
+    dialogue.length > MAX_DIALOGUE_LINES
+  ) {
+    throw new Error(
+      `Dialogue must contain between 1 and ${MAX_DIALOGUE_LINES} lines.`
+    );
+  }
+
+  return dialogue.map((line, index) => {
+    if (!line || typeof line !== 'object') {
+      throw new Error(
+        `Dialogue line ${index + 1} is invalid.`
+      );
     }
+
+    const text = String(line.text || '').trim();
+
+    if (
+      !text ||
+      text.length > MAX_TEXT_LENGTH
+    ) {
+      throw new Error(
+        `Dialogue line ${index + 1} has invalid text.`
+      );
+    }
+
+    const startTime = Number(line.startTime);
+    const endTime = Number(line.endTime);
+
+    if (
+      !Number.isFinite(startTime) ||
+      !Number.isFinite(endTime) ||
+      startTime < 0 ||
+      endTime <= startTime ||
+      endTime > 30
+    ) {
+      throw new Error(
+        `Dialogue line ${index + 1} has invalid timing.`
+      );
+    }
+
+    return {
+      characterId,
+      text,
+      startTime,
+      endTime
+    };
+  });
+}
+
+// ============================================
+// SUBMIT LIP-SYNC JOB
+// ============================================
+
+async function submitLipSync({
+  videoUrl,
+  audioUrl,
+  dialogue,
+  characterId,
+  characterImageUrl,
+  settings = {}
+} = {}) {
+  const normalizedDialogue = validateInput({
+    videoUrl,
+    audioUrl,
+    dialogue,
+    characterId
   });
 
-  if (!result || !Buffer.isBuffer(result.video)) {
-    throw new Error('Lip-sync provider returned no video.');
-  }
+  const controller = new AbortController();
 
-  if (result.video.length > MAX_VIDEO_SIZE) {
-    throw new Error('Lip-synced video exceeds the size limit.');
-  }
+  const timeout = setTimeout(
+    () => controller.abort(),
+    getTimeout()
+  );
 
-  return {
-    success: true,
-    characterId,
-    video: result.video,
-    contentType: result.contentType || 'video/mp4',
-    provider: result.provider || 'configured-lipsync-worker'
-  };
-}
+  try {
+    const headers = {
+      'Content-Type': 'application/json',
+      'Accept': 'application/json'
+    };
 
-async function synchronizeDialogueLines(input) {
-  if (!input || !Array.isArray(input.lines) || !input.lines.length) {
-    throw new Error('Dialogue lines are required.');
-  }
+    if (env.WORKER_SECRET) {
+      headers['X-Worker-Secret'] = env.WORKER_SECRET;
+    }
 
-  if (input.lines.length > 100) {
-    throw new Error('A maximum of 100 dialogue lines is supported.');
-  }
-
-  const results = [];
-
-  for (const line of input.lines) {
-    const result = await synchronizeDialogue({
-      audio: line.audio,
-      video: line.video,
-      characterId: line.characterId,
-      enhanceFace: input.enhanceFace
+    const response = await fetch(getWorkerUrl(), {
+      method: 'POST',
+      headers,
+      signal: controller.signal,
+      body: JSON.stringify({
+        videoUrl,
+        audioUrl,
+        dialogue: normalizedDialogue,
+        characterId,
+        characterImageUrl: characterImageUrl || null,
+        settings: {
+          preserveOriginalAudio:
+            settings.preserveOriginalAudio === true,
+          syncMode:
+            settings.syncMode === 'precise'
+              ? 'precise'
+              : 'standard'
+        }
+      })
     });
 
-    results.push({
-      lineId: line.lineId || null,
-      characterId: line.characterId,
-      ...result
-    });
-  }
+    const result = await response.json();
 
-  return {
-    success: true,
-    totalLines: results.length,
-    results
-  };
+    if (!response.ok || result.success === false) {
+      throw new Error(
+        result.message ||
+        result.error ||
+        `Lip-sync worker returned HTTP ${response.status}.`
+      );
+    }
+
+    const taskId =
+      result.taskId ||
+      result.jobId ||
+      result.id;
+
+    if (!taskId) {
+      throw new Error(
+        'Lip-sync worker did not return a task ID.'
+      );
+    }
+
+    return {
+      success: true,
+      taskId,
+      status: result.status || 'queued',
+      provider: result.provider || 'lip-sync-worker'
+    };
+
+  } catch (error) {
+    if (error.name === 'AbortError') {
+      throw new Error(
+        'Lip-sync worker request timed out.'
+      );
+    }
+
+    throw error;
+
+  } finally {
+    clearTimeout(timeout);
+  }
 }
+
+// ============================================
+// EXPORTS
+// ============================================
 
 module.exports = {
-  synchronizeDialogue,
-  synchronizeDialogueLines
+  submitLipSync,
+  validateInput
 };
