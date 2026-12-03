@@ -31,15 +31,32 @@ exports.handler = async function (event) {
       monitorLimit: 5
     });
 
+    if (result && result.skipped) {
+      return {
+        statusCode: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store'
+        },
+        body: JSON.stringify({
+          success: true,
+          skipped: true,
+          message: 'Worker cycle skipped because another worker is active.'
+        })
+      };
+    }
+
+    const success = Boolean(result && result.success);
+
     return {
-      statusCode: result.success ? 200 : 500,
+      statusCode: success ? 200 : 500,
       headers: {
         'Content-Type': 'application/json',
         'Cache-Control': 'no-store'
       },
       body: JSON.stringify({
-        success: result.success,
-        message: result.success
+        success,
+        message: success
           ? 'Worker cycle completed.'
           : 'Worker cycle completed with errors.',
         result
@@ -47,6 +64,8 @@ exports.handler = async function (event) {
     };
   } catch (error) {
     const statusCode = error.statusCode || 500;
+
+    console.error('Background worker error:', error.message);
 
     return {
       statusCode,
