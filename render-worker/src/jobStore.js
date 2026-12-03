@@ -42,6 +42,8 @@ function getTaskKey(taskId) {
 }
 
 async function createJob(taskId, payload) {
+  validateTaskId(taskId);
+
   if (!payload || typeof payload !== 'object') {
     throw new Error('Render payload is required.');
   }
@@ -90,6 +92,8 @@ async function getJob(taskId) {
 }
 
 async function updateJob(taskId, updates = {}) {
+  validateTaskId(taskId);
+
   if (!updates || typeof updates !== 'object') {
     throw new Error('Job updates must be an object.');
   }
@@ -139,8 +143,51 @@ async function updateJob(taskId, updates = {}) {
   return nextJob;
 }
 
+// Find jobs that need recovery after a worker restart.
+async function getRecoverableJobs() {
+  const store = getJobsStore();
+
+  const result = await store.list({
+    prefix: 'renders/'
+  });
+
+  const blobs = Array.isArray(result.blobs)
+    ? result.blobs
+    : [];
+
+  const recoverableJobs = [];
+
+  for (const blob of blobs) {
+    if (
+      !blob ||
+      typeof blob.key !== 'string' ||
+      !/^renders\/[a-f0-9-]{36}\.json$/i.test(blob.key)
+    ) {
+      continue;
+    }
+
+    const job = await store.get(blob.key, {
+      type: 'json'
+    });
+
+    if (!job || !job.taskId || !job.payload) {
+      continue;
+    }
+
+    if (
+      job.status === 'Queued' ||
+      job.status === 'Processing'
+    ) {
+      recoverableJobs.push(job);
+    }
+  }
+
+  return recoverableJobs;
+}
+
 module.exports = {
   createJob,
   getJob,
-  updateJob
+  updateJob,
+  getRecoverableJobs
 };
