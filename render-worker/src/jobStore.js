@@ -68,6 +68,52 @@ function validateTaskId(taskId) {
   return taskId;
 }
 
+function validateIdempotencyInput(payload) {
+  if (
+    !payload ||
+    typeof payload !== 'object' ||
+    Array.isArray(payload)
+  ) {
+    throw new Error('A valid render payload is required.');
+  }
+
+  const userId = payload.userId;
+  const flowJobId = payload.jobId;
+
+  if (
+    typeof userId !== 'string' ||
+    !userId.trim() ||
+    userId.length > 200
+  ) {
+    throw new Error('A valid user ID is required.');
+  }
+
+  if (
+    typeof flowJobId !== 'string' ||
+    !flowJobId.trim() ||
+    flowJobId.length > 200
+  ) {
+    throw new Error('A valid Flow job ID is required.');
+  }
+
+  return {
+    userId: userId.trim(),
+    flowJobId: flowJobId.trim()
+  };
+}
+
+function getIdempotencyKey(payload) {
+  const { userId, flowJobId } =
+    validateIdempotencyInput(payload);
+
+  const hash = crypto
+    .createHash('sha256')
+    .update(`${userId}:${flowJobId}`)
+    .digest('hex');
+
+  return `idempotency/${hash}.json`;
+}
+
 function getJobKey(taskId) {
   return `jobs/${validateTaskId(taskId)}.json`;
 }
@@ -165,6 +211,94 @@ async function createJob(taskId, payload) {
 
     throw error;
   }
+}
+
+// ============================================
+// CREATE OR GET IDEMPOTENT JOB
+// ============================================
+
+async function createOrGetJob(proposedTaskId, payload) {
+  validateTaskId(proposedTaskId);
+
+  const store = getJobsStore();
+  const indexKey = getIdempotencyKey(payload);
+
+  const identity = validateIdempotencyInput(payload);
+
+  let taskId = proposedTaskId;
+  let isNewRequest = false;
+
+  const indexRecord = {
+    taskId,
+    userId: identity.userId,
+    flowJobId: identity.flowJobId,
+    createdAt: new Date().toISOString()
+  };
+
+  // Atomically claim this Flow job's render identity.
+  try {
+    await store.setJSON(
+      indexKey,
+      indexRecord,
+      {
+        onlyIfNew: true
+      }
+    );
+
+    isNewRequest = true;
+  } catch (error) {
+    if (!isConditionalWriteConflict(error)) {
+      throw error;
+    }
+
+    const existingIndex = await store.getJSON(indexKey);
+
+    if (
+      !existingIndex ||
+      !existingIndex.taskId
+    ) {
+      throw new Error(
+        'Could not resolve the existing render request. Please retry.'
+      );
+    }
+
+    taskId = validateTaskId(existingIndex.taskId);
+  }
+
+  // The index is written before the job.
+  // If a process stops between these operations,
+  // a repeated request can safely recreate the same job.
+  let job = await getJob(taskId);
+
+  if (!job) {
+    try {
+      job = await createJob(taskId, payload);
+    } catch (error) {
+      // Another request may have created the same job.
+      job = await getJob(taskId);
+
+      if (!job) {
+        throw error;
+      }
+    }
+  }
+
+  // Verify that the stored task still belongs to
+  // the same original Flow job and user.
+  if (
+    !job.payload ||
+    job.payload.userId !== identity.userId ||
+    job.payload.jobId !== identity.flowJobId
+  ) {
+    throw new Error(
+      'Render idempotency record does not match the submitted job.'
+    );
+  }
+
+  return {
+    job,
+    created: isNewRequest
+  };
 }
 
 // ============================================
@@ -377,7 +511,6 @@ async function acquireRenderLock(taskId) {
       expiresAt: now + LOCK_TTL_MS
     };
 
-    // First attempt: create a new lock.
     if (attempt === 0) {
       try {
         await store.setJSON(
@@ -400,7 +533,6 @@ async function acquireRenderLock(taskId) {
       }
     }
 
-    // Existing lock: inspect its current owner.
     const existing = await store.getWithMetadata(
       key,
       {
@@ -420,14 +552,12 @@ async function acquireRenderLock(taskId) {
 
     const currentLock = existing.data;
 
-    // An unexpired lock belongs to another worker.
     if (
       Number(currentLock.expiresAt) > Date.now()
     ) {
       return null;
     }
 
-    // Replace an expired lock using compare-and-swap.
     try {
       await store.setJSON(
         key,
@@ -561,7 +691,6 @@ async function releaseRenderLock(lockToken) {
 
     const currentLock = result.data;
 
-    // Never release another worker's lock.
     if (
       currentLock.owner !== owner ||
       currentLock.taskId !== taskId
@@ -599,6 +728,7 @@ async function releaseRenderLock(lockToken) {
 
 module.exports = {
   createJob,
+  createOrGetJob,
   getJob,
   updateJob,
   getRecoverableJobs,
