@@ -25,215 +25,152 @@ const ALLOWED_LANGUAGES = [
   'English'
 ];
 
-// ============================================
-// HELPERS
-// ============================================
-
-function normalizeAccent(value) {
-  const match = ALLOWED_ACCENTS.find(
-    item =>
-      item.toLowerCase() ===
-      String(value || 'American').toLowerCase()
-  );
-
-  if (!match) {
-    throw new Error(
-      'Only American and British accents are supported.'
-    );
-  }
-
-  return match;
-}
-
-function normalizeGender(value) {
-  const gender = String(value || 'female').toLowerCase();
-
-  if (!ALLOWED_GENDERS.includes(gender)) {
-    throw new Error('Unsupported voice gender.');
-  }
-
-  return gender;
-}
-
-function normalizeLanguage(value) {
-  const match = ALLOWED_LANGUAGES.find(
-    item =>
-      item.toLowerCase() ===
-      String(value || 'English').toLowerCase()
-  );
-
-  if (!match) {
-    throw new Error('Only English voice generation is supported.');
-  }
-
-  return match;
-}
-
-function normalizeDialogue(inputPayload) {
-  if (!inputPayload || typeof inputPayload !== 'object') {
-    throw new Error('Voice job input is required.');
-  }
-
-  let dialogue;
+function normalizeDialogue(inputPayload = {}) {
+  let dialogue = [];
 
   if (Array.isArray(inputPayload.dialogue)) {
     dialogue = inputPayload.dialogue;
-  } else if (typeof inputPayload.text === 'string') {
+  } else if (
+    typeof inputPayload.text === 'string' &&
+    inputPayload.text.trim()
+  ) {
     dialogue = [{
       text: inputPayload.text,
-      characterId: inputPayload.characterId,
-      voice: inputPayload.voice || {}
+      voice: inputPayload.voice,
+      gender: inputPayload.gender,
+      accent: inputPayload.accent,
+      language: inputPayload.language,
+      voiceModel: inputPayload.voiceModel,
+      settings: inputPayload.settings
     }];
-  } else {
-    throw new Error('Voice job must contain dialogue or text.');
   }
 
   if (!dialogue.length) {
-    throw new Error('At least one dialogue line is required.');
+    throw new Error('Voice generation text is required.');
   }
 
   if (dialogue.length > MAX_DIALOGUE_LINES) {
-    throw new Error(
-      `Dialogue cannot contain more than ${MAX_DIALOGUE_LINES} lines.`
-    );
+    throw new Error('Too many dialogue lines.');
   }
 
   return dialogue.map((line, index) => {
     if (!line || typeof line !== 'object') {
-      throw new Error(`Dialogue line ${index + 1} is invalid.`);
+      throw new Error(`Invalid dialogue line ${index + 1}.`);
     }
 
-    if (
-      typeof line.text !== 'string' ||
-      !line.text.trim() ||
-      line.text.length > MAX_TEXT_LENGTH
-    ) {
+    const text = String(line.text || '').trim();
+
+    if (!text) {
+      throw new Error(`Dialogue line ${index + 1} is empty.`);
+    }
+
+    if (text.length > MAX_TEXT_LENGTH) {
       throw new Error(
-        `Dialogue line ${index + 1} must contain valid text.`
+        `Dialogue line ${index + 1} exceeds the maximum length.`
       );
     }
 
-    const voice = line.voice || {};
+    const accent = line.accent || 'American';
+    const gender = line.gender || 'female';
+    const language = line.language || 'English';
 
-    const gender = normalizeGender(
-      voice.gender || line.gender
-    );
+    if (!ALLOWED_ACCENTS.includes(accent)) {
+      throw new Error(`Unsupported accent: ${accent}.`);
+    }
 
-    const accent = normalizeAccent(
-      voice.accent || line.accent
-    );
+    if (!ALLOWED_GENDERS.includes(gender)) {
+      throw new Error(`Unsupported voice gender: ${gender}.`);
+    }
 
-    const language = normalizeLanguage(
-      voice.language || line.language
-    );
-
-    const settings = voice.settings || {
-      speed: voice.speed ?? line.speed ?? 1,
-      pitch: voice.pitch ?? line.pitch ?? 0,
-      volume: voice.volume ?? line.volume ?? 1
-    };
+    if (!ALLOWED_LANGUAGES.includes(language)) {
+      throw new Error(`Unsupported language: ${language}.`);
+    }
 
     return {
-      text: line.text.trim(),
-
-      characterId:
-        line.characterId ||
-        voice.characterId ||
-        inputPayload.characterId ||
-        null,
-
-      voiceModel:
-        voice.voiceModel ||
-        voice.voiceId ||
-        line.voiceModel ||
-        inputPayload.voiceModel ||
-        'default',
-
+      text,
+      voice: line.voice || null,
       gender,
       accent,
       language,
-      settings
+      voiceModel: line.voiceModel || line.voiceId || null,
+      settings: {
+        ...(line.settings || {}),
+        ...(line.speed !== undefined
+          ? { speed: line.speed }
+          : {}),
+        ...(line.pitch !== undefined
+          ? { pitch: line.pitch }
+          : {}),
+        ...(line.volume !== undefined
+          ? { volume: line.volume }
+          : {}),
+        ...(line.emotion !== undefined
+          ? { emotion: line.emotion }
+          : {})
+      }
     };
   });
 }
 
-function getAudioExtension(contentType) {
-  const type = String(contentType || '').toLowerCase();
-
-  if (type.includes('wav')) {
-    return 'wav';
-  }
-
-  throw new Error(
-    'Unsupported generated audio format. WAV is required.'
-  );
+function createAudioFileName(jobId, index) {
+  return `voice-${jobId}-${index + 1}.wav`;
 }
-
-// ============================================
-// PROCESS VOICE JOB
-// ============================================
 
 async function processVoiceJob({
   userId,
   jobId,
   projectId,
   sceneId,
-  inputPayload
-}) {
-  if (!userId || !jobId) {
-    throw new Error(
-      'Voice job requires a user ID and job ID.'
-    );
+  inputPayload = {}
+} = {}) {
+  if (!userId) {
+    throw new Error('User ID is required for voice generation.');
+  }
+
+  if (!jobId) {
+    throw new Error('Job ID is required for voice generation.');
   }
 
   const dialogue = normalizeDialogue(inputPayload);
-
   const audioAssets = [];
 
-  for (let index = 0; index < dialogue.length; index += 1) {
+  for (let index = 0; index < dialogue.length; index++) {
     const line = dialogue[index];
 
-    const result = await generateSpeech({
+    const speech = await generateSpeech({
       text: line.text,
-      language: line.language,
+      voice: line.voice,
+      gender: line.gender,
       accent: line.accent,
+      language: line.language,
       voiceModel: line.voiceModel,
-      characterId: line.characterId,
-      settings: line.settings
+      settings: line.settings,
+      outputFormat: 'wav'
     });
 
     if (
-      !result ||
-      result.success !== true ||
-      !Buffer.isBuffer(result.buffer) ||
-      result.buffer.length === 0
+      !speech ||
+      !Buffer.isBuffer(speech.buffer)
     ) {
       throw new Error(
-        `Audio generation failed for dialogue line ${index + 1}.`
+        `Voice generation returned invalid audio for line ${index + 1}.`
       );
     }
 
-    const extension = getAudioExtension(
-      result.contentType
-    );
+    const fileName = createAudioFileName(jobId, index);
 
-    const fileName = [
-      'voice',
-      jobId,
-      String(index + 1),
-      `${Date.now()}.${extension}`
-    ].join('-');
+    const contentType = speech.contentType || 'audio/wav';
 
     const saved = await mediaService.saveAudio({
       userId,
       fileName,
-      contentType: result.contentType,
-      buffer: result.buffer
+      contentType,
+      buffer: speech.buffer
     });
 
     if (!saved || !saved.key) {
       throw new Error(
-        `Audio storage failed for dialogue line ${index + 1}.`
+        `Unable to save generated audio for line ${index + 1}.`
       );
     }
 
@@ -245,44 +182,33 @@ async function processVoiceJob({
       type: 'audio',
       name: fileName,
       storageKey: saved.key,
-      contentType: result.contentType,
-      size: saved.size,
-      metadata: {
-        lineNumber: index + 1,
-        characterId: line.characterId,
-        accent: result.accent,
-        language: result.language,
-        duration: result.duration,
-        voiceId: result.voiceId
-      }
+      contentType,
+      fileSize: saved.size,
+      duration: speech.duration,
+      provider: speech.provider || 'piper'
     });
 
     audioAssets.push({
-      lineNumber: index + 1,
-      characterId: line.characterId,
-      storageKey: saved.key,
-      contentType: result.contentType,
-      duration: result.duration,
-      asset
+      ...asset,
+      text: line.text,
+      accent: line.accent,
+      language: line.language,
+      gender: line.gender,
+      voiceModel: line.voiceModel
     });
   }
 
   return {
     success: true,
     jobId,
+    userId,
     projectId: projectId || null,
     sceneId: sceneId || null,
-    totalLines: audioAssets.length,
     audioAssets
   };
 }
 
-// ============================================
-// EXPORTS
-// ============================================
-
 module.exports = {
-  processVoiceJob,
   normalizeDialogue,
-  getAudioExtension
+  processVoiceJob
 };
