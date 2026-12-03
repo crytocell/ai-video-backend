@@ -27,20 +27,21 @@ const PORT = Number(process.env.PORT) || 10000;
 const MEDIA_STORE = 'flow-ai-media';
 
 const activeTasks = new Set();
+
 const LOCK_RENEW_INTERVAL = 60 * 1000;
 const RECOVERY_INTERVAL = 60 * 1000;
 
 app.disable('x-powered-by');
 
-app.use(helmet({
-  crossOriginResourcePolicy: {
-    policy: 'cross-origin'
-  }
-}));
+app.use(helmet());
 
 app.use(express.json({
   limit: '2mb'
 }));
+
+// ============================================
+// AUTHENTICATION
+// ============================================
 
 function timingSafeStringCompare(a, b) {
   const first = Buffer.from(String(a));
@@ -85,6 +86,10 @@ function requireWorkerSecret(req, res, next) {
   next();
 }
 
+// ============================================
+// STORAGE
+// ============================================
+
 function getMediaStore() {
   const siteID = String(
     process.env.NETLIFY_SITE_ID || ''
@@ -107,6 +112,13 @@ function getMediaStore() {
   });
 }
 
+function getSafeUserId(userId) {
+  return String(userId).replace(
+    /[^a-zA-Z0-9_-]/g,
+    '_'
+  );
+}
+
 function validateTaskId(taskId) {
   return (
     typeof taskId === 'string' &&
@@ -114,12 +126,9 @@ function validateTaskId(taskId) {
   );
 }
 
-function getSafeUserId(userId) {
-  return String(userId).replace(
-    /[^a-zA-Z0-9_-]/g,
-    '_'
-  );
-}
+// ============================================
+// DISTRIBUTED RENDER EXECUTION
+// ============================================
 
 async function executeRender(taskId, payload) {
   if (
@@ -139,9 +148,10 @@ async function executeRender(taskId, payload) {
   let lockToken = null;
   let renewalTimer = null;
   let renewalPromise = null;
+  let lockLost = false;
 
   try {
-    // Atomically claim the task.
+    // Only one worker can claim this task.
     lockToken = await acquireRenderLock(taskId);
 
     if (!lockToken) {
@@ -160,7 +170,8 @@ async function executeRender(taskId, payload) {
 
     if (
       existingJob.status === 'Completed' ||
-      existingJob.status === 'Failed'
+      existingJob.status === 'Failed' ||
+      existingJob.status === 'Cancelled'
     ) {
       return null;
     }
@@ -171,23 +182,27 @@ async function executeRender(taskId, payload) {
       error: null
     });
 
-    // Renew the lease while FFmpeg is running.
+    // Renew the distributed lock while rendering.
     renewalTimer = setInterval(() => {
-      if (renewalPromise) {
+      if (renewalPromise || lockLost) {
         return;
       }
 
       renewalPromise = renewRenderLock(lockToken)
         .then((renewed) => {
           if (!renewed) {
+            lockLost = true;
+
             console.error(
-              `[Render ${taskId}] Lock renewal failed.`
+              `[Render ${taskId}] Lock ownership lost.`
             );
           }
         })
         .catch((error) => {
+          lockLost = true;
+
           console.error(
-            `[Render ${taskId}] Lock renewal error:`,
+            `[Render ${taskId}] Lock renewal failed:`,
             error.message
           );
         })
@@ -200,10 +215,17 @@ async function executeRender(taskId, payload) {
       renewalTimer.unref();
     }
 
+    // Execute FFmpeg rendering.
     const result = await renderVideo(payload, {
       taskId,
 
       onProgress: async (progress) => {
+        if (lockLost) {
+          throw new Error(
+            'Render worker lost ownership of this task.'
+          );
+        }
+
         await updateJob(taskId, {
           status: 'Processing',
           progress: Math.max(
@@ -213,6 +235,19 @@ async function executeRender(taskId, payload) {
         });
       }
     });
+
+    // Wait for any renewal already in progress.
+    if (renewalPromise) {
+      await renewalPromise;
+    }
+
+    if (lockLost) {
+      console.error(
+        `[Render ${taskId}] Output discarded because lock ownership was lost.`
+      );
+
+      return null;
+    }
 
     if (
       !result ||
@@ -224,6 +259,7 @@ async function executeRender(taskId, payload) {
       );
     }
 
+    // Save success only while this worker still owns the lock.
     await updateJob(taskId, {
       status: 'Completed',
       progress: 100,
@@ -238,7 +274,9 @@ async function executeRender(taskId, payload) {
       error: null
     });
 
-    console.log(`[Render ${taskId}] Completed.`);
+    console.log(
+      `[Render ${taskId}] Completed successfully.`
+    );
 
     return result;
   } catch (error) {
@@ -247,18 +285,21 @@ async function executeRender(taskId, payload) {
       error.message
     );
 
-    try {
-      await updateJob(taskId, {
-        status: 'Failed',
-        error: String(
-          error.message || 'Rendering failed.'
-        ).slice(0, 2000)
-      });
-    } catch (updateError) {
-      console.error(
-        `[Render ${taskId}] Could not save failure status:`,
-        updateError.message
-      );
+    // Never let an old worker overwrite a newer owner's result.
+    if (!lockLost && lockToken) {
+      try {
+        await updateJob(taskId, {
+          status: 'Failed',
+          error: String(
+            error.message || 'Rendering failed.'
+          ).slice(0, 2000)
+        });
+      } catch (updateError) {
+        console.error(
+          `[Render ${taskId}] Could not save failure status:`,
+          updateError.message
+        );
+      }
     }
 
     return null;
@@ -271,6 +312,7 @@ async function executeRender(taskId, payload) {
       await renewalPromise;
     }
 
+    // releaseRenderLock checks ownership before releasing.
     if (lockToken) {
       try {
         await releaseRenderLock(lockToken);
@@ -286,7 +328,10 @@ async function executeRender(taskId, payload) {
   }
 }
 
-// Find and resume unfinished jobs.
+// ============================================
+// JOB RECOVERY
+// ============================================
+
 async function recoverPendingRenders() {
   try {
     const jobs = await getRecoverableJobs();
@@ -322,7 +367,10 @@ async function recoverPendingRenders() {
   }
 }
 
-// Health check.
+// ============================================
+// HEALTH CHECK
+// ============================================
+
 app.get('/health', (req, res) => {
   res.status(200).json({
     success: true,
@@ -332,7 +380,10 @@ app.get('/health', (req, res) => {
   });
 });
 
-// Create a rendering task.
+// ============================================
+// CREATE RENDER
+// ============================================
+
 app.post(
   '/renders',
   requireWorkerSecret,
@@ -356,7 +407,10 @@ app.post(
 
       await createJob(taskId, payload);
 
-      executeRender(taskId, payload).catch((error) => {
+      executeRender(
+        taskId,
+        payload
+      ).catch((error) => {
         console.error(
           `[Render ${taskId}] Unexpected error:`,
           error.message
@@ -385,7 +439,10 @@ app.post(
   }
 );
 
-// Check task status.
+// ============================================
+// RENDER STATUS
+// ============================================
+
 app.get(
   '/renders/:taskId',
   requireWorkerSecret,
@@ -435,7 +492,10 @@ app.get(
   }
 );
 
-// Download completed video.
+// ============================================
+// DOWNLOAD RENDERED VIDEO
+// ============================================
+
 app.get(
   '/renders/:taskId/download',
   requireWorkerSecret,
@@ -473,11 +533,17 @@ app.get(
         job.payload && job.payload.userId || ''
       );
 
+      if (!userId) {
+        return res.status(400).json({
+          success: false,
+          message: 'Render task has no user ID.'
+        });
+      }
+
       const expectedPrefix =
         `${getSafeUserId(userId)}/exports/`;
 
       if (
-        !userId ||
         !job.storageKey.startsWith(expectedPrefix) ||
         job.storageKey.includes('..') ||
         job.storageKey.includes('\\')
@@ -490,9 +556,12 @@ app.get(
 
       const store = getMediaStore();
 
-      const data = await store.get(job.storageKey, {
-        type: 'arrayBuffer'
-      });
+      const data = await store.get(
+        job.storageKey,
+        {
+          type: 'arrayBuffer'
+        }
+      );
 
       if (!data) {
         return res.status(404).json({
@@ -510,13 +579,25 @@ app.get(
         });
       }
 
-      res.setHeader('Content-Type', 'video/mp4');
-      res.setHeader('Content-Length', buffer.length);
+      res.setHeader(
+        'Content-Type',
+        'video/mp4'
+      );
+
+      res.setHeader(
+        'Content-Length',
+        buffer.length
+      );
+
       res.setHeader(
         'Content-Disposition',
         `attachment; filename="${taskId}.mp4"`
       );
-      res.setHeader('Cache-Control', 'private, no-store');
+
+      res.setHeader(
+        'Cache-Control',
+        'private, no-store'
+      );
 
       return res.status(200).send(buffer);
     } catch (error) {
@@ -533,7 +614,10 @@ app.get(
   }
 );
 
-// Handle invalid JSON and unexpected errors.
+// ============================================
+// ERROR HANDLER
+// ============================================
+
 app.use((error, req, res, next) => {
   console.error(
     'Render worker error:',
@@ -550,15 +634,23 @@ app.use((error, req, res, next) => {
   });
 });
 
-const server = app.listen(PORT, '0.0.0.0', () => {
-  console.log(
-    `Flow AI Render Worker listening on port ${PORT}`
-  );
+// ============================================
+// START SERVER
+// ============================================
 
-  recoverPendingRenders();
-});
+const server = app.listen(
+  PORT,
+  '0.0.0.0',
+  () => {
+    console.log(
+      `Flow AI Render Worker listening on port ${PORT}`
+    );
 
-// Retry recovery if Netlify storage is temporarily unavailable at startup.
+    recoverPendingRenders();
+  }
+);
+
+// Retry recovery periodically.
 const recoveryTimer = setInterval(() => {
   recoverPendingRenders();
 }, RECOVERY_INTERVAL);
