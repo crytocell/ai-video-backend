@@ -13,22 +13,49 @@ const STORE_NAME = 'flow-ai-media';
 const MAX_TOTAL_DURATION = 30;
 const MAX_SCENE_DURATION = 8.5;
 const MAX_SCENES = 10;
+
 const MAX_AUDIO_TRACKS_PER_SCENE = 20;
 const MAX_INPUT_BYTES = 100 * 1024 * 1024;
 const MAX_OUTPUT_BYTES = 100 * 1024 * 1024;
 
+const COMMAND_TIMEOUT = 180000;
+const MAX_PROGRESS = 99;
+
+const FRAME_RATE = 30;
+const AUDIO_SAMPLE_RATE = 48000;
+
 const ASPECT_RATIOS = {
-  '16:9': { width: 1280, height: 720 },
-  '9:16': { width: 720, height: 1280 },
-  '1:1': { width: 720, height: 720 }
+  '16:9': {
+    width: 1280,
+    height: 720
+  },
+  '9:16': {
+    width: 720,
+    height: 1280
+  },
+  '1:1': {
+    width: 720,
+    height: 720
+  }
 };
 
+// ============================================
+// STORAGE
+// ============================================
+
 function getMediaStore() {
-  const siteID = String(process.env.NETLIFY_SITE_ID || '').trim();
-  const token = String(process.env.NETLIFY_AUTH_TOKEN || '').trim();
+  const siteID = String(
+    process.env.NETLIFY_SITE_ID || ''
+  ).trim();
+
+  const token = String(
+    process.env.NETLIFY_AUTH_TOKEN || ''
+  ).trim();
 
   if (!siteID || !token) {
-    throw new Error('Netlify storage credentials are not configured.');
+    throw new Error(
+      'NETLIFY_SITE_ID and NETLIFY_AUTH_TOKEN must be configured.'
+    );
   }
 
   return getStore({
@@ -38,34 +65,154 @@ function getMediaStore() {
   });
 }
 
-function runCommand(command, args, timeout = 180000) {
+function sanitizeUserId(userId) {
+  return String(userId).replace(
+    /[^a-zA-Z0-9_-]/g,
+    '_'
+  );
+}
+
+function validateStorageKey(key, userId, label) {
+  if (
+    typeof key !== 'string' ||
+    !key.trim() ||
+    key.startsWith('/') ||
+    key.includes('..') ||
+    key.includes('\\') ||
+    key.includes('\0')
+  ) {
+    throw new Error(
+      `${label} has an invalid storage key.`
+    );
+  }
+
+  if (!key.startsWith(`${userId}/`)) {
+    throw new Error(
+      `${label} does not belong to the requested user.`
+    );
+  }
+
+  return key;
+}
+
+async function downloadStorageFile(
+  storageKey,
+  destination,
+  userId,
+  label
+) {
+  validateStorageKey(
+    storageKey,
+    userId,
+    label
+  );
+
+  const store = getMediaStore();
+
+  const data = await store.get(storageKey, {
+    type: 'arrayBuffer'
+  });
+
+  if (!data) {
+    throw new Error(
+      `${label} was not found in storage.`
+    );
+  }
+
+  const buffer = Buffer.from(data);
+
+  if (!buffer.length) {
+    throw new Error(
+      `${label} is empty.`
+    );
+  }
+
+  if (buffer.length > MAX_INPUT_BYTES) {
+    throw new Error(
+      `${label} exceeds the 100 MB input limit.`
+    );
+  }
+
+  await fs.writeFile(destination, buffer);
+
+  return {
+    size: buffer.length,
+    path: destination
+  };
+}
+
+async function uploadRenderedVideo(
+  filePath,
+  userId,
+  taskId
+) {
+  const buffer = await fs.readFile(filePath);
+
+  if (!buffer.length) {
+    throw new Error(
+      'Rendered video output is empty.'
+    );
+  }
+
+  if (buffer.length > MAX_OUTPUT_BYTES) {
+    throw new Error(
+      'Rendered video exceeds the 100 MB output limit.'
+    );
+  }
+
+  const safeUserId = sanitizeUserId(userId);
+
+  const storageKey =
+    `${safeUserId}/exports/${Date.now()}-${taskId}.mp4`;
+
+  const store = getMediaStore();
+
+  await store.set(storageKey, buffer, {
+    metadata: {
+      contentType: 'video/mp4',
+      taskId,
+      userId: safeUserId
+    }
+  });
+
+  return {
+    storageKey,
+    size: buffer.length,
+    contentType: 'video/mp4',
+    fileName: `${taskId}.mp4`
+  };
+}
+
+// ============================================
+// COMMAND EXECUTION
+// ============================================
+
+function runCommand(command, args, timeout = COMMAND_TIMEOUT) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
-      stdio: ['ignore', 'pipe', 'pipe']
+      stdio: ['ignore', 'ignore', 'pipe']
     });
 
-    let stdout = '';
     let stderr = '';
     let settled = false;
 
     const timer = setTimeout(() => {
+      if (settled) return;
+
+      settled = true;
+
       child.kill('SIGKILL');
 
-      if (!settled) {
-        settled = true;
-        reject(new Error(`${command} timed out.`));
-      }
+      reject(
+        new Error(
+          `${command} timed out after ${timeout}ms.`
+        )
+      );
     }, timeout);
 
-    child.stdout.on('data', (data) => {
-      if (stdout.length < 1024 * 1024) {
-        stdout += data.toString();
-      }
-    });
-
-    child.stderr.on('data', (data) => {
+    child.stderr.on('data', (chunk) => {
       if (stderr.length < 12000) {
-        stderr += data.toString();
+        stderr += chunk.toString();
       }
     });
 
@@ -74,6 +221,7 @@ function runCommand(command, args, timeout = 180000) {
 
       settled = true;
       clearTimeout(timer);
+
       reject(error);
     });
 
@@ -85,553 +233,877 @@ function runCommand(command, args, timeout = 180000) {
 
       if (code !== 0) {
         return reject(
-          new Error(`${command} failed: ${stderr.slice(-3000)}`)
+          new Error(
+            `${command} failed: ${stderr.slice(-5000)}`
+          )
         );
       }
 
-      resolve({ stdout, stderr });
+      resolve({
+        code,
+        stderr
+      });
     });
   });
 }
 
-function validateStorageKey(key, userId) {
-  if (
-    typeof key !== 'string' ||
-    !key.trim() ||
-    key.length > 1024
-  ) {
-    throw new Error('Invalid media storage key.');
-  }
+async function probeMedia(filePath) {
+  const result = await new Promise((resolve, reject) => {
+    const child = spawn('ffprobe', [
+      '-v',
+      'error',
+      '-show_streams',
+      '-show_format',
+      '-of',
+      'json',
+      filePath
+    ], {
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
 
-  const normalizedUserId = String(userId);
+    let stdout = '';
+    let stderr = '';
 
-  if (!key.startsWith(`${normalizedUserId}/`)) {
-    throw new Error('Media storage key does not belong to this user.');
-  }
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString();
+    });
 
-  if (
-    key.includes('..') ||
-    key.startsWith('/') ||
-    key.includes('\\')
-  ) {
-    throw new Error('Unsafe media storage key.');
-  }
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
 
-  return key;
-}
+    child.on('error', reject);
 
-function getSceneStorageKey(scene, userId) {
-  return validateStorageKey(
-    scene.videoStorageKey || scene.storageKey,
-    userId
-  );
-}
+    child.on('close', (code) => {
+      if (code !== 0) {
+        return reject(
+          new Error(
+            `FFprobe failed: ${stderr.slice(-3000)}`
+          )
+        );
+      }
 
-function getSceneAudioTracks(scene, userId) {
-  const tracks = scene.audioTracks === undefined
-    ? []
-    : scene.audioTracks;
-
-  if (
-    !Array.isArray(tracks) ||
-    tracks.length > MAX_AUDIO_TRACKS_PER_SCENE
-  ) {
-    throw new Error('Invalid scene audio tracks.');
-  }
-
-  return tracks.map((track) => {
-    if (!track || typeof track !== 'object') {
-      throw new Error('Invalid audio track.');
-    }
-
-    const storageKey = validateStorageKey(
-      track.storageKey || track.audioStorageKey || track.key,
-      userId
-    );
-
-    const startTime = track.startTime === undefined
-      ? 0
-      : Number(track.startTime);
-
-    const duration = Number(track.duration);
-
-    const volume = track.volume === undefined
-      ? 1
-      : Number(track.volume);
-
-    if (
-      !Number.isFinite(startTime) ||
-      startTime < 0 ||
-      !Number.isFinite(duration) ||
-      duration <= 0 ||
-      !Number.isFinite(volume) ||
-      volume < 0 ||
-      volume > 3
-    ) {
-      throw new Error('Invalid audio track timing or volume.');
-    }
-
-    return {
-      storageKey,
-      startTime,
-      duration,
-      volume
-    };
+      try {
+        resolve(JSON.parse(stdout));
+      } catch (error) {
+        reject(
+          new Error('Unable to read media information.')
+        );
+      }
+    });
   });
+
+  return result;
 }
 
-function getAspectRatio(value) {
-  const ratio = ASPECT_RATIOS[value || '16:9'];
+// ============================================
+// VALIDATION
+// ============================================
 
-  if (!ratio) {
-    throw new Error('Unsupported video aspect ratio.');
+function validateUserId(userId) {
+  if (
+    typeof userId !== 'string' ||
+    !userId.trim() ||
+    userId.length > 200
+  ) {
+    throw new Error(
+      'A valid user ID is required.'
+    );
   }
 
-  return ratio;
+  return userId;
+}
+
+function validateTaskId(taskId) {
+  if (
+    typeof taskId !== 'string' ||
+    !/^[a-f0-9-]{36}$/i.test(taskId)
+  ) {
+    throw new Error(
+      'A valid render task ID is required.'
+    );
+  }
+}
+
+function validateDuration(value, label, maximum) {
+  const duration = Number(value);
+
+  if (
+    !Number.isFinite(duration) ||
+    duration <= 0 ||
+    duration > maximum
+  ) {
+    throw new Error(
+      `${label} must be greater than 0 and no more than ${maximum} seconds.`
+    );
+  }
+
+  return duration;
+}
+
+function normalizeAudioTrack(track, sceneDuration, userId, label) {
+  if (!track || typeof track !== 'object') {
+    throw new Error(
+      `${label} is invalid.`
+    );
+  }
+
+  const storageKey =
+    track.storageKey ||
+    track.audioStorageKey ||
+    track.key;
+
+  validateStorageKey(
+    storageKey,
+    userId,
+    label
+  );
+
+  const startTime = Number(
+    track.startTime ?? 0
+  );
+
+  const duration = track.duration == null
+    ? sceneDuration - startTime
+    : Number(track.duration);
+
+  const volume = track.volume == null
+    ? 1
+    : Number(track.volume);
+
+  if (
+    !Number.isFinite(startTime) ||
+    startTime < 0 ||
+    startTime >= sceneDuration
+  ) {
+    throw new Error(
+      `${label} has an invalid start time.`
+    );
+  }
+
+  if (
+    !Number.isFinite(duration) ||
+    duration <= 0 ||
+    startTime + duration > sceneDuration + 0.05
+  ) {
+    throw new Error(
+      `${label} exceeds its scene duration.`
+    );
+  }
+
+  if (
+    !Number.isFinite(volume) ||
+    volume < 0 ||
+    volume > 3
+  ) {
+    throw new Error(
+      `${label} volume must be between 0 and 3.`
+    );
+  }
+
+  return {
+    storageKey,
+    startTime,
+    duration,
+    volume
+  };
+}
+
+function normalizeScene(scene, index, userId) {
+  if (!scene || typeof scene !== 'object') {
+    throw new Error(
+      `Scene ${index + 1} is invalid.`
+    );
+  }
+
+  const duration = validateDuration(
+    scene.duration,
+    `Scene ${index + 1}`,
+    MAX_SCENE_DURATION
+  );
+
+  const videoStorageKey =
+    scene.videoStorageKey ||
+    scene.storageKey ||
+    scene.videoKey;
+
+  validateStorageKey(
+    videoStorageKey,
+    userId,
+    `Scene ${index + 1} video`
+  );
+
+  const rawTracks = scene.audioTracks || [];
+
+  if (
+    !Array.isArray(rawTracks) ||
+    rawTracks.length > MAX_AUDIO_TRACKS_PER_SCENE
+  ) {
+    throw new Error(
+      `Scene ${index + 1} has too many audio tracks.`
+    );
+  }
+
+  const audioTracks = rawTracks.map(
+    (track, trackIndex) =>
+      normalizeAudioTrack(
+        track,
+        duration,
+        userId,
+        `Scene ${index + 1} audio track ${trackIndex + 1}`
+      )
+  );
+
+  return {
+    sceneNumber: Number(
+      scene.sceneNumber || index + 1
+    ),
+    duration,
+    videoStorageKey,
+    audioTracks,
+    transition: scene.transition || 'cut'
+  };
+}
+
+function normalizeBackgroundMusic(
+  music,
+  totalDuration,
+  userId
+) {
+  if (music == null || music === false) {
+    return null;
+  }
+
+  if (typeof music !== 'object' || Array.isArray(music)) {
+    throw new Error(
+      'Background music must be an object.'
+    );
+  }
+
+  const storageKey =
+    music.storageKey ||
+    music.audioStorageKey ||
+    music.key;
+
+  validateStorageKey(
+    storageKey,
+    userId,
+    'Background music'
+  );
+
+  const startTime = Number(
+    music.startTime ?? 0
+  );
+
+  const duration = music.duration == null
+    ? totalDuration - startTime
+    : Number(music.duration);
+
+  const volume = music.volume == null
+    ? 0.25
+    : Number(music.volume);
+
+  if (
+    !Number.isFinite(startTime) ||
+    startTime < 0 ||
+    startTime >= totalDuration
+  ) {
+    throw new Error(
+      'Background music has an invalid start time.'
+    );
+  }
+
+  if (
+    !Number.isFinite(duration) ||
+    duration <= 0 ||
+    startTime + duration > totalDuration + 0.05
+  ) {
+    throw new Error(
+      'Background music exceeds the final video duration.'
+    );
+  }
+
+  if (
+    !Number.isFinite(volume) ||
+    volume < 0 ||
+    volume > 3
+  ) {
+    throw new Error(
+      'Background music volume must be between 0 and 3.'
+    );
+  }
+
+  return {
+    storageKey,
+    startTime,
+    duration,
+    volume,
+    loop: music.loop === true
+  };
 }
 
 function validatePayload(payload) {
   if (!payload || typeof payload !== 'object') {
-    throw new Error('Render payload is required.');
+    throw new Error(
+      'Render payload is required.'
+    );
   }
 
-  if (
-    typeof payload.userId !== 'string' ||
-    !payload.userId.trim()
-  ) {
-    throw new Error('Render user ID is required.');
-  }
+  const userId = validateUserId(payload.userId);
 
   if (
     !Array.isArray(payload.scenes) ||
     payload.scenes.length === 0 ||
     payload.scenes.length > MAX_SCENES
   ) {
-    throw new Error('Invalid render scene list.');
-  }
-
-  let totalDuration = 0;
-
-  for (const scene of payload.scenes) {
-    if (!scene || typeof scene !== 'object') {
-      throw new Error('Invalid render scene.');
-    }
-
-    const duration = Number(scene.duration);
-
-    if (
-      !Number.isFinite(duration) ||
-      duration <= 0 ||
-      duration > MAX_SCENE_DURATION
-    ) {
-      throw new Error(
-        'Every scene must be between 0 and 8.5 seconds.'
-      );
-    }
-
-    getSceneStorageKey(scene, payload.userId);
-
-    const audioTracks = getSceneAudioTracks(
-      scene,
-      payload.userId
-    );
-
-    for (const track of audioTracks) {
-      if (track.startTime + track.duration > duration + 0.05) {
-        throw new Error(
-          'An audio track extends beyond its scene duration.'
-        );
-      }
-    }
-
-    totalDuration += duration;
-  }
-
-  if (
-    totalDuration > MAX_TOTAL_DURATION ||
-    totalDuration <= 0
-  ) {
     throw new Error(
-      'Combined video duration cannot exceed 30 seconds.'
+      `A render must contain between 1 and ${MAX_SCENES} scenes.`
     );
   }
 
-  if (payload.totalDuration !== undefined) {
-    const requestedDuration = Number(payload.totalDuration);
-
-    if (
-      !Number.isFinite(requestedDuration) ||
-      requestedDuration <= 0 ||
-      requestedDuration > MAX_TOTAL_DURATION ||
-      totalDuration > requestedDuration + 0.1
-    ) {
-      throw new Error('Invalid requested video duration.');
-    }
-  }
-
-  return totalDuration;
-}
-
-async function downloadMedia(
-  store,
-  storageKey,
-  directory,
-  fileName
-) {
-  const data = await store.get(storageKey, {
-    type: 'arrayBuffer'
-  });
-
-  if (!data) {
-    throw new Error(`Media file was not found: ${storageKey}`);
-  }
-
-  const buffer = Buffer.from(data);
-
-  if (
-    buffer.length === 0 ||
-    buffer.length > MAX_INPUT_BYTES
-  ) {
-    throw new Error('Media file has an invalid file size.');
-  }
-
-  const filePath = path.join(directory, fileName);
-
-  await fs.writeFile(filePath, buffer);
-
-  return filePath;
-}
-
-async function downloadScene(
-  store,
-  storageKey,
-  directory,
-  index
-) {
-  return downloadMedia(
-    store,
-    storageKey,
-    directory,
-    `scene-${index + 1}-source.mp4`
+  const scenes = payload.scenes.map(
+    (scene, index) =>
+      normalizeScene(scene, index, userId)
   );
+
+  const totalDuration = scenes.reduce(
+    (total, scene) => total + scene.duration,
+    0
+  );
+
+  if (totalDuration > MAX_TOTAL_DURATION) {
+    throw new Error(
+      `Final video cannot exceed ${MAX_TOTAL_DURATION} seconds.`
+    );
+  }
+
+  const aspectRatio = payload.aspectRatio || '16:9';
+
+  if (!ASPECT_RATIOS[aspectRatio]) {
+    throw new Error(
+      'Unsupported video aspect ratio.'
+    );
+  }
+
+  const backgroundMusic = normalizeBackgroundMusic(
+    payload.backgroundMusic,
+    totalDuration,
+    userId
+  );
+
+  return {
+    userId,
+    scenes,
+    totalDuration,
+    aspectRatio,
+    resolution: payload.resolution || '720p',
+    backgroundMusic,
+    options: payload.options || {}
+  };
 }
 
-async function hasAudioStream(filePath) {
-  const result = await runCommand('ffprobe', [
-    '-v', 'error',
-    '-select_streams', 'a:0',
-    '-show_entries', 'stream=codec_type',
-    '-of', 'json',
-    filePath
-  ], 30000);
-
-  const data = JSON.parse(result.stdout || '{}');
-
-  return Array.isArray(data.streams) &&
-    data.streams.length > 0;
+function getAspectRatio(aspectRatio) {
+  return ASPECT_RATIOS[aspectRatio] || ASPECT_RATIOS['16:9'];
 }
+
+// ============================================
+// SCENE RENDERING
+// ============================================
 
 async function normalizeScene(
-  inputPath,
-  outputPath,
-  duration,
-  dimensions,
-  audioTrackPaths = []
+  scene,
+  sceneIndex,
+  directory,
+  userId,
+  dimensions
 ) {
-  const width = dimensions.width;
-  const height = dimensions.height;
+  const videoPath = path.join(
+    directory,
+    `scene-${sceneIndex}-source.mp4`
+  );
 
-  const videoFilter =
-    `scale=${width}:${height}:force_original_aspect_ratio=decrease,` +
-    `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,` +
-    'setsar=1,fps=30,format=yuv420p';
+  const outputPath = path.join(
+    directory,
+    `scene-${sceneIndex}-normalized.mp4`
+  );
 
-  const audioExists = await hasAudioStream(inputPath);
+  await downloadStorageFile(
+    scene.videoStorageKey,
+    videoPath,
+    userId,
+    `Scene ${sceneIndex} video`
+  );
+
+  const videoInfo = await probeMedia(videoPath);
+
+  const hasVideo = (videoInfo.streams || []).some(
+    (stream) => stream.codec_type === 'video'
+  );
+
+  if (!hasVideo) {
+    throw new Error(
+      `Scene ${sceneIndex} source does not contain video.`
+    );
+  }
+
+  const hasAudio = (videoInfo.streams || []).some(
+    (stream) => stream.codec_type === 'audio'
+  );
+
+  const audioPaths = [];
+
+  for (
+    let i = 0;
+    i < scene.audioTracks.length;
+    i += 1
+  ) {
+    const track = scene.audioTracks[i];
+
+    const audioPath = path.join(
+      directory,
+      `scene-${sceneIndex}-audio-${i}.bin`
+    );
+
+    await downloadStorageFile(
+      track.storageKey,
+      audioPath,
+      userId,
+      `Scene ${sceneIndex} audio track ${i + 1}`
+    );
+
+    audioPaths.push(audioPath);
+  }
 
   const args = [
     '-y',
-    '-i', inputPath
+    '-i',
+    videoPath
   ];
 
-  let baseAudioIndex = 0;
-
-  if (!audioExists) {
-    baseAudioIndex = 1;
-
-    args.push(
-      '-f', 'lavfi',
-      '-t', String(duration),
-      '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000'
-    );
+  for (const audioPath of audioPaths) {
+    args.push('-i', audioPath);
   }
-
-  for (const track of audioTrackPaths) {
-    args.push('-i', track.filePath);
-  }
-
-  const baseLabel = 'baseaudio';
 
   const filters = [];
 
   filters.push(
-    `[${baseAudioIndex}:a:0]` +
-    `aresample=48000,` +
-    `apad,atrim=duration=${duration},` +
-    `asetpts=PTS-STARTPTS` +
-    `[${baseLabel}]`
+    `[0:v:0]trim=duration=${scene.duration},` +
+    'setpts=PTS-STARTPTS,' +
+    `scale=${dimensions.width}:${dimensions.height}:force_original_aspect_ratio=decrease,` +
+    `pad=${dimensions.width}:${dimensions.height}:(ow-iw)/2:(oh-ih)/2,` +
+    'setsar=1,' +
+    `fps=${FRAME_RATE},` +
+    'format=yuv420p[vout]'
   );
 
-  const mixLabels = [baseLabel];
+  if (hasAudio) {
+    filters.push(
+      `[0:a:0]aresample=${AUDIO_SAMPLE_RATE},` +
+      'aformat=sample_fmts=fltp:channel_layouts=stereo,' +
+      'asetpts=PTS-STARTPTS,' +
+      `apad,atrim=duration=${scene.duration}[baseaudio]`
+    );
+  } else {
+    filters.push(
+      `anullsrc=r=${AUDIO_SAMPLE_RATE}:cl=stereo,` +
+      `atrim=duration=${scene.duration}[baseaudio]`
+    );
+  }
 
-  for (let index = 0; index < audioTrackPaths.length; index += 1) {
-    const track = audioTrackPaths[index];
-    const inputIndex = audioExists
-      ? index + 1
-      : index + 2;
+  const audioLabels = ['[baseaudio]'];
 
-    const label = `dialogue${index}`;
+  for (
+    let i = 0;
+    i < scene.audioTracks.length;
+    i += 1
+  ) {
+    const track = scene.audioTracks[i];
+    const inputIndex = i + 1;
+    const outputLabel = `dialogue${i}`;
 
-    const delayMilliseconds = Math.round(
+    const delayMs = Math.round(
       track.startTime * 1000
     );
 
     filters.push(
       `[${inputIndex}:a:0]` +
-      `aresample=48000,` +
       `atrim=duration=${track.duration},` +
-      `asetpts=PTS-STARTPTS,` +
+      'asetpts=PTS-STARTPTS,' +
+      `aresample=${AUDIO_SAMPLE_RATE},` +
+      'aformat=sample_fmts=fltp:channel_layouts=stereo,' +
       `volume=${track.volume},` +
-      `adelay=${delayMilliseconds}:all=1,` +
-      `apad,atrim=duration=${duration}` +
-      `[${label}]`
+      `adelay=${delayMs}:all=1` +
+      `[${outputLabel}]`
     );
 
-    mixLabels.push(label);
+    audioLabels.push(
+      `[${outputLabel}]`
+    );
   }
 
-  const mixInputs = mixLabels
-    .map((label) => `[${label}]`)
-    .join('');
-
   filters.push(
-    `${mixInputs}` +
-    `amix=inputs=${mixLabels.length}:duration=first:` +
-    `dropout_transition=0:normalize=0,` +
-    `atrim=duration=${duration}` +
-    `[aout]`
+    `${audioLabels.join('')}` +
+    `amix=inputs=${audioLabels.length}:duration=longest:dropout_transition=0:normalize=0,` +
+    `atrim=duration=${scene.duration},` +
+    `asetpts=PTS-STARTPTS[aout]`
   );
 
   args.push(
-    '-filter_complex', filters.join(';'),
-    '-map', '0:v:0',
-    '-map', '[aout]',
-    '-vf', videoFilter,
-    '-t', String(duration),
-    '-c:v', 'libx264',
-    '-preset', 'veryfast',
-    '-crf', '23',
-    '-profile:v', 'high',
-    '-c:a', 'aac',
-    '-b:a', '128k',
-    '-ar', '48000',
-    '-ac', '2',
-    '-movflags', '+faststart',
-    '-shortest',
+    '-filter_complex',
+    filters.join(';'),
+
+    '-map',
+    '[vout]',
+
+    '-map',
+    '[aout]',
+
+    '-t',
+    String(scene.duration),
+
+    '-r',
+    String(FRAME_RATE),
+
+    '-c:v',
+    'libx264',
+
+    '-preset',
+    'veryfast',
+
+    '-crf',
+    '23',
+
+    '-pix_fmt',
+    'yuv420p',
+
+    '-c:a',
+    'aac',
+
+    '-b:a',
+    '192k',
+
+    '-ar',
+    String(AUDIO_SAMPLE_RATE),
+
+    '-ac',
+    '2',
+
+    '-movflags',
+    '+faststart',
+
     outputPath
   );
 
-  await runCommand('ffmpeg', args, 180000);
-
-  const stats = await fs.stat(outputPath);
-
-  if (!stats.size) {
-    throw new Error('FFmpeg produced an empty scene.');
-  }
-}
-
-function escapeConcatPath(filePath) {
-  return filePath.replace(/'/g, "'\\''");
-}
-
-async function concatenateScenes(scenePaths, outputPath) {
-  const listPath = path.join(
-    path.dirname(outputPath),
-    'scenes.txt'
+  await runCommand(
+    'ffmpeg',
+    args
   );
-
-  const contents = scenePaths
-    .map((filePath) => {
-      return `file '${escapeConcatPath(filePath)}'`;
-    })
-    .join('\n');
-
-  await fs.writeFile(listPath, contents, 'utf8');
-
-  await runCommand('ffmpeg', [
-    '-y',
-    '-f', 'concat',
-    '-safe', '0',
-    '-i', listPath,
-    '-c', 'copy',
-    '-movflags', '+faststart',
-    outputPath
-  ], 180000);
 
   return outputPath;
 }
 
-async function uploadFinalVideo(
-  outputPath,
-  userId,
-  taskId
-) {
-  const stats = await fs.stat(outputPath);
+// ============================================
+// CONCATENATE SCENES
+// ============================================
 
-  if (
-    !stats.size ||
-    stats.size > MAX_OUTPUT_BYTES
-  ) {
+function escapeConcatPath(filePath) {
+  return filePath
+    .replace(/\\/g, '/')
+    .replace(/'/g, "'\\''");
+}
+
+async function concatenateScenes(
+  sceneFiles,
+  directory,
+  outputPath
+) {
+  const listPath = path.join(
+    directory,
+    'scenes.txt'
+  );
+
+  const contents = sceneFiles
+    .map((file) => `file '${escapeConcatPath(file)}'`)
+    .join('\n');
+
+  await fs.writeFile(
+    listPath,
+    contents,
+    'utf8'
+  );
+
+  await runCommand('ffmpeg', [
+    '-y',
+    '-f',
+    'concat',
+    '-safe',
+    '0',
+    '-i',
+    listPath,
+    '-c',
+    'copy',
+    '-movflags',
+    '+faststart',
+    outputPath
+  ]);
+
+  return outputPath;
+}
+
+// ============================================
+// BACKGROUND MUSIC MIXING
+// ============================================
+
+async function mixBackgroundMusic(
+  inputVideo,
+  music,
+  totalDuration,
+  directory,
+  userId,
+  outputPath
+) {
+  if (!music) {
+    return inputVideo;
+  }
+
+  const musicPath = path.join(
+    directory,
+    'background-music.bin'
+  );
+
+  await downloadStorageFile(
+    music.storageKey,
+    musicPath,
+    userId,
+    'Background music'
+  );
+
+  const musicInfo = await probeMedia(musicPath);
+
+  const hasAudio = (musicInfo.streams || []).some(
+    (stream) => stream.codec_type === 'audio'
+  );
+
+  if (!hasAudio) {
     throw new Error(
-      'Rendered video exceeds the allowed output size.'
+      'Background music file contains no audio stream.'
     );
   }
 
-  const buffer = await fs.readFile(outputPath);
-  const store = getMediaStore();
+  const args = ['-y', '-i', inputVideo];
 
-  const safeUserId = String(userId).replace(
-    /[^a-zA-Z0-9_-]/g,
-    '_'
+  if (music.loop) {
+    args.push(
+      '-stream_loop',
+      '-1'
+    );
+  }
+
+  args.push(
+    '-i',
+    musicPath
   );
 
-  const storageKey =
-    `${safeUserId}/exports/${Date.now()}-${taskId}.mp4`;
+  const delayMs = Math.round(
+    music.startTime * 1000
+  );
 
-  await store.set(storageKey, buffer, {
-    metadata: {
-      contentType: 'video/mp4',
-      fileName: `${taskId}.mp4`,
-      userId: String(userId),
-      taskId,
-      category: 'exports'
-    }
-  });
+  const filter = [
+    `[1:a:0]aresample=${AUDIO_SAMPLE_RATE},`,
+    'aformat=sample_fmts=fltp:channel_layouts=stereo,',
+    `atrim=duration=${music.duration},`,
+    'asetpts=PTS-STARTPTS,',
+    `volume=${music.volume},`,
+    `adelay=${delayMs}:all=1[bgmusic];`,
+    '[0:a:0][bgmusic]',
+    'amix=inputs=2:duration=first:dropout_transition=0:normalize=0,',
+    `atrim=duration=${totalDuration},`,
+    'asetpts=PTS-STARTPTS[aout]'
+  ].join('');
 
-  return {
-    storageKey,
-    contentType: 'video/mp4',
-    size: stats.size,
-    fileName: `${taskId}.mp4`
-  };
+  args.push(
+    '-filter_complex',
+    filter,
+
+    '-map',
+    '0:v:0',
+
+    '-map',
+    '[aout]',
+
+    '-c:v',
+    'copy',
+
+    '-c:a',
+    'aac',
+
+    '-b:a',
+    '192k',
+
+    '-ar',
+    String(AUDIO_SAMPLE_RATE),
+
+    '-ac',
+    '2',
+
+    '-t',
+    String(totalDuration),
+
+    '-movflags',
+    '+faststart',
+
+    outputPath
+  );
+
+  await runCommand(
+    'ffmpeg',
+    args
+  );
+
+  return outputPath;
 }
 
+// ============================================
+// MAIN RENDER FUNCTION
+// ============================================
+
 async function renderVideo(payload, options = {}) {
-  const totalDuration = validatePayload(payload);
+  const specification = validatePayload(payload);
 
   const taskId = options.taskId || crypto.randomUUID();
 
+  validateTaskId(taskId);
+
+  const {
+    userId,
+    scenes,
+    totalDuration,
+    aspectRatio,
+    backgroundMusic
+  } = specification;
+
+  const dimensions = getAspectRatio(aspectRatio);
+
   const directory = await fs.mkdtemp(
-    path.join(os.tmpdir(), 'flow-render-')
+    path.join(
+      os.tmpdir(),
+      'flow-render-'
+    )
   );
 
-  const dimensions = getAspectRatio(
-    payload.aspectRatio || '16:9'
-  );
-
-  const store = getMediaStore();
-  const normalizedPaths = [];
-
-  const reportProgress = async (value) => {
+  const reportProgress = async (progress) => {
     if (typeof options.onProgress === 'function') {
-      await options.onProgress(value);
+      await options.onProgress(
+        Math.max(
+          1,
+          Math.min(
+            MAX_PROGRESS,
+            Math.round(progress)
+          )
+        )
+      );
     }
   };
 
   try {
-    await reportProgress(3);
+    await reportProgress(2);
+
+    const sceneFiles = [];
 
     for (
-      let index = 0;
-      index < payload.scenes.length;
-      index += 1
+      let i = 0;
+      i < scenes.length;
+      i += 1
     ) {
-      const scene = payload.scenes[index];
+      const scene = scenes[i];
 
-      const sourcePath = await downloadScene(
-        store,
-        getSceneStorageKey(scene, payload.userId),
-        directory,
-        index
-      );
-
-      const audioTracks = getSceneAudioTracks(
+      const sceneFile = await normalizeScene(
         scene,
-        payload.userId
-      );
-
-      const audioTrackPaths = [];
-
-      for (
-        let audioIndex = 0;
-        audioIndex < audioTracks.length;
-        audioIndex += 1
-      ) {
-        const track = audioTracks[audioIndex];
-
-        const filePath = await downloadMedia(
-          store,
-          track.storageKey,
-          directory,
-          `scene-${index + 1}-audio-${audioIndex + 1}`
-        );
-
-        audioTrackPaths.push({
-          ...track,
-          filePath
-        });
-      }
-
-      const normalizedPath = path.join(
+        i + 1,
         directory,
-        `scene-${index + 1}.mp4`
+        userId,
+        dimensions
       );
 
-      await normalizeScene(
-        sourcePath,
-        normalizedPath,
-        Number(scene.duration),
-        dimensions,
-        audioTrackPaths
-      );
+      sceneFiles.push(sceneFile);
 
-      normalizedPaths.push(normalizedPath);
+      const progress =
+        5 + ((i + 1) / scenes.length) * 65;
 
-      await reportProgress(
-        5 + Math.round(
-          ((index + 1) / payload.scenes.length) * 65
-        )
-      );
+      await reportProgress(progress);
     }
 
-    const outputPath = path.join(
+    const concatenatedPath = path.join(
       directory,
-      'flow-final.mp4'
+      'concatenated.mp4'
     );
 
     await concatenateScenes(
-      normalizedPaths,
-      outputPath
+      sceneFiles,
+      directory,
+      concatenatedPath
     );
 
-    await reportProgress(85);
+    await reportProgress(75);
 
-    const uploaded = await uploadFinalVideo(
-      outputPath,
-      payload.userId,
+    const finalPath = path.join(
+      directory,
+      'final.mp4'
+    );
+
+    let renderedPath = concatenatedPath;
+
+    if (backgroundMusic) {
+      renderedPath = await mixBackgroundMusic(
+        concatenatedPath,
+        backgroundMusic,
+        totalDuration,
+        directory,
+        userId,
+        finalPath
+      );
+    }
+
+    await reportProgress(88);
+
+    const finalInfo = await probeMedia(
+      renderedPath
+    );
+
+    const finalVideoStream = (
+      finalInfo.streams || []
+    ).find(
+      (stream) => stream.codec_type === 'video'
+    );
+
+    if (!finalVideoStream) {
+      throw new Error(
+        'Final output does not contain a video stream.'
+      );
+    }
+
+    const duration = Number(
+      finalInfo.format && finalInfo.format.duration
+    );
+
+    if (
+      Number.isFinite(duration) &&
+      duration > MAX_TOTAL_DURATION + 0.1
+    ) {
+      throw new Error(
+        'Rendered video exceeded the 30-second limit.'
+      );
+    }
+
+    await reportProgress(93);
+
+    const uploaded = await uploadRenderedVideo(
+      renderedPath,
+      userId,
       taskId
     );
 
-    await reportProgress(100);
+    await reportProgress(99);
 
     return {
       success: true,
@@ -640,8 +1112,10 @@ async function renderVideo(payload, options = {}) {
       contentType: uploaded.contentType,
       size: uploaded.size,
       fileName: uploaded.fileName,
-      duration: totalDuration,
-      aspectRatio: payload.aspectRatio || '16:9'
+      duration: Number.isFinite(duration)
+        ? duration
+        : totalDuration,
+      aspectRatio
     };
   } finally {
     await fs.rm(directory, {
@@ -650,6 +1124,10 @@ async function renderVideo(payload, options = {}) {
     }).catch(() => {});
   }
 }
+
+// ============================================
+// EXPORTS
+// ============================================
 
 module.exports = {
   renderVideo,
