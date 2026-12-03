@@ -39,6 +39,12 @@ function parseJSON(value, fallback = {}) {
   }
 }
 
+function escapeFormulaValue(value) {
+  return String(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'");
+}
+
 function formatJob(record) {
   if (!record) return null;
 
@@ -88,8 +94,10 @@ function validateJobInput(input) {
 
   if (
     input.duration !== undefined &&
-    (!Number.isFinite(Number(input.duration)) ||
-      Number(input.duration) <= 0)
+    (
+      !Number.isFinite(Number(input.duration)) ||
+      Number(input.duration) <= 0
+    )
   ) {
     throw new Error('Invalid job duration.');
   }
@@ -153,9 +161,10 @@ async function createJob(input) {
   const table = getJobsTable();
 
   if (input.idempotencyKey) {
+    const key = escapeFormulaValue(input.idempotencyKey);
+
     const existing = await table.select({
-      filterByFormula:
-        `{IdempotencyKey}='${String(input.idempotencyKey).replace(/'/g, "\\'")}'`,
+      filterByFormula: `{IdempotencyKey}='${key}'`,
       maxRecords: 1
     }).firstPage();
 
@@ -164,7 +173,9 @@ async function createJob(input) {
     }
   }
 
-  const record = await table.create(buildCreateFields(input));
+  const record = await table.create(
+    buildCreateFields(input)
+  );
 
   return formatJob(record);
 }
@@ -208,7 +219,8 @@ function buildUpdateFields(updates) {
 
   for (const [key, field] of Object.entries(mapping)) {
     if (updates[key] !== undefined) {
-      fields[field] = updates[key] === null ? '' : updates[key];
+      fields[field] =
+        updates[key] === null ? '' : updates[key];
     }
   }
 
@@ -249,7 +261,10 @@ async function updateJob(jobId, updates = {}) {
     return getJob(jobId);
   }
 
-  const record = await getJobsTable().update(jobId, fields);
+  const record = await getJobsTable().update(
+    jobId,
+    fields
+  );
 
   return formatJob(record);
 }
@@ -312,9 +327,15 @@ async function heartbeat(jobId, progress) {
   };
 
   if (progress !== undefined) {
+    const numericProgress = Number(progress);
+
+    if (!Number.isFinite(numericProgress)) {
+      throw new Error('Invalid worker progress.');
+    }
+
     updates.progress = Math.max(
       0,
-      Math.min(99, Number(progress) || 0)
+      Math.min(99, numericProgress)
     );
   }
 
