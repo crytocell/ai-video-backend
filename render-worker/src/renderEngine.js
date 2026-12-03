@@ -187,7 +187,11 @@ async function uploadRenderedVideo(
 // COMMAND EXECUTION
 // ============================================
 
-function runCommand(command, args, timeout = COMMAND_TIMEOUT) {
+function runCommand(
+  command,
+  args,
+  timeout = COMMAND_TIMEOUT
+) {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       stdio: ['ignore', 'ignore', 'pipe']
@@ -248,7 +252,7 @@ function runCommand(command, args, timeout = COMMAND_TIMEOUT) {
 }
 
 async function probeMedia(filePath) {
-  const result = await new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     const child = spawn('ffprobe', [
       '-v',
       'error',
@@ -287,17 +291,17 @@ async function probeMedia(filePath) {
         resolve(JSON.parse(stdout));
       } catch (error) {
         reject(
-          new Error('Unable to read media information.')
+          new Error(
+            'Unable to read media information.'
+          )
         );
       }
     });
   });
-
-  return result;
 }
 
 // ============================================
-// VALIDATION
+// VALIDATION HELPERS
 // ============================================
 
 function validateUserId(userId) {
@@ -341,7 +345,16 @@ function validateDuration(value, label, maximum) {
   return duration;
 }
 
-function normalizeAudioTrack(track, sceneDuration, userId, label) {
+// ============================================
+// AUDIO TRACK VALIDATION
+// ============================================
+
+function normalizeAudioTrack(
+  track,
+  sceneDuration,
+  userId,
+  label
+) {
   if (!track || typeof track !== 'object') {
     throw new Error(
       `${label} is invalid.`
@@ -409,7 +422,15 @@ function normalizeAudioTrack(track, sceneDuration, userId, label) {
   };
 }
 
-function normalizeScene(scene, index, userId) {
+// ============================================
+// SCENE VALIDATION
+// ============================================
+
+function validateAndNormalizeScene(
+  scene,
+  index,
+  userId
+) {
   if (!scene || typeof scene !== 'object') {
     throw new Error(
       `Scene ${index + 1} is invalid.`
@@ -465,6 +486,10 @@ function normalizeScene(scene, index, userId) {
   };
 }
 
+// ============================================
+// BACKGROUND MUSIC VALIDATION
+// ============================================
+
 function normalizeBackgroundMusic(
   music,
   totalDuration,
@@ -474,7 +499,10 @@ function normalizeBackgroundMusic(
     return null;
   }
 
-  if (typeof music !== 'object' || Array.isArray(music)) {
+  if (
+    typeof music !== 'object' ||
+    Array.isArray(music)
+  ) {
     throw new Error(
       'Background music must be an object.'
     );
@@ -542,6 +570,10 @@ function normalizeBackgroundMusic(
   };
 }
 
+// ============================================
+// COMPLETE PAYLOAD VALIDATION
+// ============================================
+
 function validatePayload(payload) {
   if (!payload || typeof payload !== 'object') {
     throw new Error(
@@ -563,7 +595,11 @@ function validatePayload(payload) {
 
   const scenes = payload.scenes.map(
     (scene, index) =>
-      normalizeScene(scene, index, userId)
+      validateAndNormalizeScene(
+        scene,
+        index,
+        userId
+      )
   );
 
   const totalDuration = scenes.reduce(
@@ -603,7 +639,8 @@ function validatePayload(payload) {
 }
 
 function getAspectRatio(aspectRatio) {
-  return ASPECT_RATIOS[aspectRatio] || ASPECT_RATIOS['16:9'];
+  return ASPECT_RATIOS[aspectRatio] ||
+    ASPECT_RATIOS['16:9'];
 }
 
 // ============================================
@@ -636,7 +673,9 @@ async function normalizeScene(
 
   const videoInfo = await probeMedia(videoPath);
 
-  const hasVideo = (videoInfo.streams || []).some(
+  const hasVideo = (
+    videoInfo.streams || []
+  ).some(
     (stream) => stream.codec_type === 'video'
   );
 
@@ -646,7 +685,9 @@ async function normalizeScene(
     );
   }
 
-  const hasAudio = (videoInfo.streams || []).some(
+  const hasAudio = (
+    videoInfo.streams || []
+  ).some(
     (stream) => stream.codec_type === 'audio'
   );
 
@@ -823,7 +864,10 @@ async function concatenateScenes(
   );
 
   const contents = sceneFiles
-    .map((file) => `file '${escapeConcatPath(file)}'`)
+    .map(
+      (file) =>
+        `file '${escapeConcatPath(file)}'`
+    )
     .join('\n');
 
   await fs.writeFile(
@@ -880,7 +924,9 @@ async function mixBackgroundMusic(
 
   const musicInfo = await probeMedia(musicPath);
 
-  const hasAudio = (musicInfo.streams || []).some(
+  const hasAudio = (
+    musicInfo.streams || []
+  ).some(
     (stream) => stream.codec_type === 'audio'
   );
 
@@ -890,7 +936,11 @@ async function mixBackgroundMusic(
     );
   }
 
-  const args = ['-y', '-i', inputVideo];
+  const args = [
+    '-y',
+    '-i',
+    inputVideo
+  ];
 
   if (music.loop) {
     args.push(
@@ -967,7 +1017,10 @@ async function mixBackgroundMusic(
 // MAIN RENDER FUNCTION
 // ============================================
 
-async function renderVideo(payload, options = {}) {
+async function renderVideo(
+  payload,
+  options = {}
+) {
   const specification = validatePayload(payload);
 
   const taskId = options.taskId || crypto.randomUUID();
@@ -1083,7 +1136,8 @@ async function renderVideo(payload, options = {}) {
     }
 
     const duration = Number(
-      finalInfo.format && finalInfo.format.duration
+      finalInfo.format &&
+      finalInfo.format.duration
     );
 
     if (
