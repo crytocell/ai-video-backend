@@ -7,7 +7,7 @@ const {
 
 const {
   runWorkerCycle
-} = require('../../src/workers/workerScheduler');
+} = require('../../src/worker/workerScheduler');
 
 exports.handler = async function (event) {
   if (event.httpMethod !== 'POST') {
@@ -15,7 +15,8 @@ exports.handler = async function (event) {
       statusCode: 405,
       headers: {
         'Content-Type': 'application/json',
-        'Allow': 'POST'
+        'Allow': 'POST',
+        'Cache-Control': 'no-store'
       },
       body: JSON.stringify({
         success: false,
@@ -31,53 +32,31 @@ exports.handler = async function (event) {
       monitorLimit: 5
     });
 
-    if (result && result.skipped) {
-      return {
-        statusCode: 200,
-        headers: {
-          'Content-Type': 'application/json',
-          'Cache-Control': 'no-store'
-        },
-        body: JSON.stringify({
-          success: true,
-          skipped: true,
-          message: 'Worker cycle skipped because another worker is active.'
-        })
-      };
-    }
-
-    const success = Boolean(result && result.success);
-
     return {
-      statusCode: success ? 200 : 500,
+      statusCode: 200,
       headers: {
         'Content-Type': 'application/json',
         'Cache-Control': 'no-store'
       },
-      body: JSON.stringify({
-        success,
-        message: success
-          ? 'Worker cycle completed.'
-          : 'Worker cycle completed with errors.',
-        result
-      })
+      body: JSON.stringify(result)
     };
   } catch (error) {
-    const statusCode = error.statusCode || 500;
-
-    console.error('Background worker error:', error.message);
+    console.error(
+      'Background worker cycle failed:',
+      error
+    );
 
     return {
-      statusCode,
+      statusCode: error.statusCode || 500,
       headers: {
         'Content-Type': 'application/json',
         'Cache-Control': 'no-store'
       },
       body: JSON.stringify({
         success: false,
-        message: statusCode === 401
-          ? 'Worker authentication failed.'
-          : 'Worker execution failed.'
+        message: error.statusCode === 401
+          ? 'Unauthorized worker request.'
+          : 'Worker cycle failed.'
       })
     };
   }
