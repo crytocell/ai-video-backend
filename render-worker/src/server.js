@@ -7,7 +7,7 @@ const crypto = require('crypto');
 const { getStore } = require('@netlify/blobs');
 
 const {
-  createJob,
+  createOrGetJob,
   getJob,
   updateJob,
   getRecoverableJobs,
@@ -114,8 +114,6 @@ function getMediaStore() {
   });
 }
 
-// Preserve the original user ID.
-// This must match renderEngine.js and mediaService.js.
 function getSafeUserId(userId) {
   if (
     typeof userId !== 'string' ||
@@ -170,7 +168,8 @@ async function executeRender(taskId, payload) {
   if (
     !validateTaskId(taskId) ||
     !payload ||
-    typeof payload !== 'object'
+    typeof payload !== 'object' ||
+    Array.isArray(payload)
   ) {
     return null;
   }
@@ -217,7 +216,6 @@ async function executeRender(taskId, payload) {
       error: null
     });
 
-    // Renew the distributed lock while rendering.
     renewalTimer = setInterval(() => {
       if (renewalPromise || lockLost) {
         return;
@@ -250,7 +248,6 @@ async function executeRender(taskId, payload) {
       renewalTimer.unref();
     }
 
-    // Execute FFmpeg rendering.
     const result = await renderVideo(payload, {
       taskId,
 
@@ -271,7 +268,6 @@ async function executeRender(taskId, payload) {
       }
     });
 
-    // Wait for any renewal already in progress.
     if (renewalPromise) {
       await renewalPromise;
     }
@@ -294,7 +290,6 @@ async function executeRender(taskId, payload) {
       );
     }
 
-    // Save success only while this worker still owns the lock.
     await updateJob(taskId, {
       status: 'Completed',
       progress: 100,
@@ -414,7 +409,7 @@ app.get('/health', (req, res) => {
 });
 
 // ============================================
-// CREATE RENDER
+// CREATE OR REUSE RENDER
 // ============================================
 
 app.post(
@@ -436,27 +431,61 @@ app.post(
         });
       }
 
-      const taskId = crypto.randomUUID();
+      // The original Flow job ID is required.
+      if (
+        typeof payload.jobId !== 'string' ||
+        !payload.jobId.trim()
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: 'The original Flow job ID is required.'
+        });
+      }
 
-      await createJob(taskId, payload);
+      getSafeUserId(payload.userId);
 
-      executeRender(
-        taskId,
+      const proposedTaskId = crypto.randomUUID();
+
+      const result = await createOrGetJob(
+        proposedTaskId,
         payload
-      ).catch((error) => {
-        console.error(
-          `[Render ${taskId}] Unexpected error:`,
-          error.message
-        );
-      });
+      );
+
+      const job = result.job;
+      const taskId = job.taskId;
+
+      // Only the first submission starts execution.
+      // A repeated request returns the existing task.
+      if (
+        result.created &&
+        (
+          job.status === 'Queued' ||
+          job.status === 'Processing'
+        )
+      ) {
+        executeRender(
+          taskId,
+          job.payload
+        ).catch((error) => {
+          console.error(
+            `[Render ${taskId}] Unexpected error:`,
+            error.message
+          );
+        });
+      }
 
       return res.status(202).json({
         success: true,
-        pending: true,
+        pending: (
+          job.status === 'Queued' ||
+          job.status === 'Processing'
+        ),
+        reused: !result.created,
         taskId,
-        status: 'Queued',
-        progress: 0,
-        provider: 'render-worker'
+        status: job.status,
+        progress: Number(job.progress) || 0,
+        provider: 'render-worker',
+        output: job.output || null
       });
     } catch (error) {
       console.error(
@@ -603,25 +632,13 @@ app.get(
         });
       }
 
-      res.setHeader(
-        'Content-Type',
-        'video/mp4'
-      );
-
-      res.setHeader(
-        'Content-Length',
-        buffer.length
-      );
-
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Length', buffer.length);
       res.setHeader(
         'Content-Disposition',
         `attachment; filename="${taskId}.mp4"`
       );
-
-      res.setHeader(
-        'Cache-Control',
-        'private, no-store'
-      );
+      res.setHeader('Cache-Control', 'private, no-store');
 
       return res.status(200).send(buffer);
     } catch (error) {
@@ -674,7 +691,6 @@ const server = app.listen(
   }
 );
 
-// Retry recovery periodically.
 const recoveryTimer = setInterval(() => {
   recoverPendingRenders();
 }, RECOVERY_INTERVAL);
