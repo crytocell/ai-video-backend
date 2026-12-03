@@ -1,324 +1,12 @@
 
 'use strict';
 
+const express = require('express');
+const helmet = require('helmet');
 const crypto = require('crypto');
 const { getStore } = require('@netlify/blobs');
 
-const STORE_NAME = 'flow-ai-render-jobs';
-const LOCK_DURATION_MS = 15 * 60 * 1000;
-
-function getJobsStore() {
-  const siteID = String(process.env.NETLIFY_SITE_ID || '').trim();
-  const token = String(process.env.NETLIFY_AUTH_TOKEN || '').trim();
-
-  if (!siteID || !token) {
-    throw new Error(
-      'NETLIFY_SITE_ID and NETLIFY_AUTH_TOKEN must be configured.'
-    );
-  }
-
-  return getStore({
-    name: STORE_NAME,
-    siteID,
-    token
-  });
-}
-
-function validateTaskId(taskId) {
-  if (
-    typeof taskId !== 'string' ||
-    !/^[a-f0-9-]{36}$/i.test(taskId)
-  ) {
-    throw new Error('Invalid render task ID.');
-  }
-}
-
-function getTaskKey(taskId) {
-  validateTaskId(taskId);
-  return `renders/${taskId}.json`;
-}
-
-function getLockKey(taskId) {
-  validateTaskId(taskId);
-  return `render-locks/${taskId}.json`;
-}
-
-async function createJob(taskId, payload) {
-  validateTaskId(taskId);
-
-  if (!payload || typeof payload !== 'object') {
-    throw new Error('Render payload is required.');
-  }
-
-  const store = getJobsStore();
-  const now = new Date().toISOString();
-
-  const job = {
-    taskId,
-    status: 'Queued',
-    progress: 0,
-    payload,
-    storageKey: null,
-    videoUrl: null,
-    error: null,
-    output: null,
-    createdAt: now,
-    updatedAt: now,
-    completedAt: null
-  };
-
-  const result = await store.setJSON(
-    getTaskKey(taskId),
-    job,
-    { onlyIfNew: true }
-  );
-
-  if (!result.modified || !result.etag) {
-    throw new Error('Could not create unique render task.');
-  }
-
-  return job;
-}
-
-async function getJob(taskId) {
-  const store = getJobsStore();
-
-  return await store.get(getTaskKey(taskId), {
-    type: 'json',
-    consistency: 'strong'
-  }) || null;
-}
-
-async function updateJob(taskId, updates = {}) {
-  validateTaskId(taskId);
-
-  if (!updates || typeof updates !== 'object') {
-    throw new Error('Job updates must be an object.');
-  }
-
-  const store = getJobsStore();
-  const key = getTaskKey(taskId);
-
-  const existing = await store.getWithMetadata(key, {
-    type: 'json',
-    consistency: 'strong'
-  });
-
-  if (!existing || !existing.data) {
-    throw new Error('Render job not found.');
-  }
-
-  const allowedFields = [
-    'status',
-    'progress',
-    'storageKey',
-    'videoUrl',
-    'error',
-    'output'
-  ];
-
-  const safeUpdates = {};
-
-  for (const field of allowedFields) {
-    if (updates[field] !== undefined) {
-      safeUpdates[field] = updates[field];
-    }
-  }
-
-  const nextJob = {
-    ...existing.data,
-    ...safeUpdates,
-    taskId,
-    updatedAt: new Date().toISOString()
-  };
-
-  if (nextJob.status === 'Completed') {
-    nextJob.completedAt = new Date().toISOString();
-    nextJob.progress = 100;
-  }
-
-  const result = await store.setJSON(key, nextJob, {
-    onlyIfMatch: existing.etag
-  });
-
-  if (!result.modified || !result.etag) {
-    throw new Error(
-      'Render job changed concurrently. Update was not applied.'
-    );
-  }
-
-  return nextJob;
-}
-
-// Atomically claim a render task.
-async function acquireRenderLock(taskId) {
-  validateTaskId(taskId);
-
-  const store = getJobsStore();
-  const key = getLockKey(taskId);
-  const owner = crypto.randomUUID();
-
-  const lock = {
-    taskId,
-    owner,
-    expiresAt: Date.now() + LOCK_DURATION_MS,
-    updatedAt: new Date().toISOString()
-  };
-
-  const current = await store.getWithMetadata(key, {
-    type: 'json',
-    consistency: 'strong'
-  });
-
-  if (!current) {
-    const created = await store.setJSON(key, lock, {
-      onlyIfNew: true
-    });
-
-    if (!created.modified || !created.etag) {
-      return null;
-    }
-
-    return { taskId, owner };
-  }
-
-  const currentLock = current.data;
-
-  if (
-    currentLock &&
-    Number(currentLock.expiresAt) > Date.now()
-  ) {
-    return null;
-  }
-
-  // The old lease expired. Replace it only if its ETag
-  // still matches the version we just inspected.
-  const replaced = await store.setJSON(key, lock, {
-    onlyIfMatch: current.etag
-  });
-
-  if (!replaced.modified || !replaced.etag) {
-    return null;
-  }
-
-  return { taskId, owner };
-}
-
-// Renew a lock while its render is running.
-async function renewRenderLock(lockToken) {
-  if (!lockToken || !lockToken.taskId || !lockToken.owner) {
-    return false;
-  }
-
-  const store = getJobsStore();
-  const key = getLockKey(lockToken.taskId);
-
-  const current = await store.getWithMetadata(key, {
-    type: 'json',
-    consistency: 'strong'
-  });
-
-  if (
-    !current ||
-    !current.data ||
-    current.data.owner !== lockToken.owner
-  ) {
-    return false;
-  }
-
-  const nextLock = {
-    ...current.data,
-    expiresAt: Date.now() + LOCK_DURATION_MS,
-    updatedAt: new Date().toISOString()
-  };
-
-  const result = await store.setJSON(key, nextLock, {
-    onlyIfMatch: current.etag
-  });
-
-  return Boolean(result.modified && result.etag);
-}
-
-// Release only the lock owned by this worker.
-// Keep the record so another worker can replace it safely.
-async function releaseRenderLock(lockToken) {
-  if (!lockToken || !lockToken.taskId || !lockToken.owner) {
-    return false;
-  }
-
-  const store = getJobsStore();
-  const key = getLockKey(lockToken.taskId);
-
-  const current = await store.getWithMetadata(key, {
-    type: 'json',
-    consistency: 'strong'
-  });
-
-  if (
-    !current ||
-    !current.data ||
-    current.data.owner !== lockToken.owner
-  ) {
-    return false;
-  }
-
-  const releasedLock = {
-    ...current.data,
-    expiresAt: 0,
-    releasedAt: new Date().toISOString()
-  };
-
-  const result = await store.setJSON(key, releasedLock, {
-    onlyIfMatch: current.etag
-  });
-
-  return Boolean(result.modified && result.etag);
-}
-
-async function getRecoverableJobs() {
-  const store = getJobsStore();
-
-  const result = await store.list({
-    prefix: 'renders/'
-  });
-
-  const blobs = Array.isArray(result.blobs)
-    ? result.blobs
-    : [];
-
-  const recoverableJobs = [];
-
-  for (const blob of blobs) {
-    if (
-      !blob ||
-      typeof blob.key !== 'string' ||
-      !/^renders\/[a-f0-9-]{36}\.json$/i.test(blob.key)
-    ) {
-      continue;
-    }
-
-    const job = await store.get(blob.key, {
-      type: 'json',
-      consistency: 'strong'
-    });
-
-    if (
-      job &&
-      job.taskId &&
-      job.payload &&
-      (
-        job.status === 'Queued' ||
-        job.status === 'Processing'
-      )
-    ) {
-      recoverableJobs.push(job);
-    }
-  }
-
-  return recoverableJobs;
-}
-
-module.exports = {
+const {
   createJob,
   getJob,
   updateJob,
@@ -326,4 +14,562 @@ module.exports = {
   acquireRenderLock,
   renewRenderLock,
   releaseRenderLock
+} = require('./jobStore');
+
+const {
+  renderVideo,
+  validatePayload
+} = require('./renderEngine');
+
+const app = express();
+
+const PORT = Number(process.env.PORT) || 10000;
+const MEDIA_STORE = 'flow-ai-media';
+
+const activeTasks = new Set();
+const LOCK_RENEW_INTERVAL = 60 * 1000;
+const RECOVERY_INTERVAL = 60 * 1000;
+
+app.disable('x-powered-by');
+
+app.use(helmet({
+  crossOriginResourcePolicy: {
+    policy: 'cross-origin'
+  }
+}));
+
+app.use(express.json({
+  limit: '2mb'
+}));
+
+function timingSafeStringCompare(a, b) {
+  const first = Buffer.from(String(a));
+  const second = Buffer.from(String(b));
+
+  if (first.length !== second.length) {
+    return false;
+  }
+
+  return crypto.timingSafeEqual(first, second);
+}
+
+function requireWorkerSecret(req, res, next) {
+  const expectedSecret = String(
+    process.env.WORKER_SECRET || ''
+  ).trim();
+
+  const suppliedSecret = String(
+    req.headers['x-worker-secret'] || ''
+  ).trim();
+
+  if (!expectedSecret) {
+    return res.status(500).json({
+      success: false,
+      message: 'Worker authentication is not configured.'
+    });
+  }
+
+  if (
+    !suppliedSecret ||
+    !timingSafeStringCompare(
+      suppliedSecret,
+      expectedSecret
+    )
+  ) {
+    return res.status(401).json({
+      success: false,
+      message: 'Unauthorized worker request.'
+    });
+  }
+
+  next();
+}
+
+function getMediaStore() {
+  const siteID = String(
+    process.env.NETLIFY_SITE_ID || ''
+  ).trim();
+
+  const token = String(
+    process.env.NETLIFY_AUTH_TOKEN || ''
+  ).trim();
+
+  if (!siteID || !token) {
+    throw new Error(
+      'Netlify storage credentials are not configured.'
+    );
+  }
+
+  return getStore({
+    name: MEDIA_STORE,
+    siteID,
+    token
+  });
+}
+
+function validateTaskId(taskId) {
+  return (
+    typeof taskId === 'string' &&
+    /^[a-f0-9-]{36}$/i.test(taskId)
+  );
+}
+
+function getSafeUserId(userId) {
+  return String(userId).replace(
+    /[^a-zA-Z0-9_-]/g,
+    '_'
+  );
+}
+
+async function executeRender(taskId, payload) {
+  if (
+    !validateTaskId(taskId) ||
+    !payload ||
+    typeof payload !== 'object'
+  ) {
+    return null;
+  }
+
+  if (activeTasks.has(taskId)) {
+    return null;
+  }
+
+  activeTasks.add(taskId);
+
+  let lockToken = null;
+  let renewalTimer = null;
+  let renewalPromise = null;
+
+  try {
+    // Atomically claim the task.
+    lockToken = await acquireRenderLock(taskId);
+
+    if (!lockToken) {
+      console.log(
+        `[Render ${taskId}] Another worker owns this task.`
+      );
+
+      return null;
+    }
+
+    const existingJob = await getJob(taskId);
+
+    if (!existingJob) {
+      throw new Error('Render task does not exist.');
+    }
+
+    if (
+      existingJob.status === 'Completed' ||
+      existingJob.status === 'Failed'
+    ) {
+      return null;
+    }
+
+    await updateJob(taskId, {
+      status: 'Processing',
+      progress: 1,
+      error: null
+    });
+
+    // Renew the lease while FFmpeg is running.
+    renewalTimer = setInterval(() => {
+      if (renewalPromise) {
+        return;
+      }
+
+      renewalPromise = renewRenderLock(lockToken)
+        .then((renewed) => {
+          if (!renewed) {
+            console.error(
+              `[Render ${taskId}] Lock renewal failed.`
+            );
+          }
+        })
+        .catch((error) => {
+          console.error(
+            `[Render ${taskId}] Lock renewal error:`,
+            error.message
+          );
+        })
+        .finally(() => {
+          renewalPromise = null;
+        });
+    }, LOCK_RENEW_INTERVAL);
+
+    if (typeof renewalTimer.unref === 'function') {
+      renewalTimer.unref();
+    }
+
+    const result = await renderVideo(payload, {
+      taskId,
+
+      onProgress: async (progress) => {
+        await updateJob(taskId, {
+          status: 'Processing',
+          progress: Math.max(
+            1,
+            Math.min(99, Number(progress) || 1)
+          )
+        });
+      }
+    });
+
+    if (
+      !result ||
+      result.success !== true ||
+      !result.storageKey
+    ) {
+      throw new Error(
+        'Rendering completed without a valid output file.'
+      );
+    }
+
+    await updateJob(taskId, {
+      status: 'Completed',
+      progress: 100,
+      storageKey: result.storageKey,
+      output: {
+        contentType: result.contentType,
+        size: result.size,
+        fileName: result.fileName,
+        duration: result.duration,
+        aspectRatio: result.aspectRatio
+      },
+      error: null
+    });
+
+    console.log(`[Render ${taskId}] Completed.`);
+
+    return result;
+  } catch (error) {
+    console.error(
+      `[Render ${taskId}]`,
+      error.message
+    );
+
+    try {
+      await updateJob(taskId, {
+        status: 'Failed',
+        error: String(
+          error.message || 'Rendering failed.'
+        ).slice(0, 2000)
+      });
+    } catch (updateError) {
+      console.error(
+        `[Render ${taskId}] Could not save failure status:`,
+        updateError.message
+      );
+    }
+
+    return null;
+  } finally {
+    if (renewalTimer) {
+      clearInterval(renewalTimer);
+    }
+
+    if (renewalPromise) {
+      await renewalPromise;
+    }
+
+    if (lockToken) {
+      try {
+        await releaseRenderLock(lockToken);
+      } catch (error) {
+        console.error(
+          `[Render ${taskId}] Could not release lock:`,
+          error.message
+        );
+      }
+    }
+
+    activeTasks.delete(taskId);
+  }
+}
+
+// Find and resume unfinished jobs.
+async function recoverPendingRenders() {
+  try {
+    const jobs = await getRecoverableJobs();
+
+    console.log(
+      `[Recovery] Found ${jobs.length} unfinished render task(s).`
+    );
+
+    for (const job of jobs) {
+      if (
+        !job ||
+        !validateTaskId(job.taskId) ||
+        !job.payload
+      ) {
+        continue;
+      }
+
+      executeRender(
+        job.taskId,
+        job.payload
+      ).catch((error) => {
+        console.error(
+          `[Recovery ${job.taskId}]`,
+          error.message
+        );
+      });
+    }
+  } catch (error) {
+    console.error(
+      '[Recovery] Could not recover render jobs:',
+      error.message
+    );
+  }
+}
+
+// Health check.
+app.get('/health', (req, res) => {
+  res.status(200).json({
+    success: true,
+    service: 'flow-ai-render-worker',
+    status: 'running',
+    activeTasks: activeTasks.size
+  });
+});
+
+// Create a rendering task.
+app.post(
+  '/renders',
+  requireWorkerSecret,
+  async (req, res) => {
+    try {
+      const payload = req.body;
+
+      validatePayload(payload);
+
+      if (
+        !Array.isArray(payload.scenes) ||
+        payload.scenes.length > 10
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: 'A maximum of 10 scenes is allowed.'
+        });
+      }
+
+      const taskId = crypto.randomUUID();
+
+      await createJob(taskId, payload);
+
+      executeRender(taskId, payload).catch((error) => {
+        console.error(
+          `[Render ${taskId}] Unexpected error:`,
+          error.message
+        );
+      });
+
+      return res.status(202).json({
+        success: true,
+        pending: true,
+        taskId,
+        status: 'Queued',
+        progress: 0,
+        provider: 'render-worker'
+      });
+    } catch (error) {
+      console.error(
+        'Render request failed:',
+        error.message
+      );
+
+      return res.status(400).json({
+        success: false,
+        message: error.message || 'Invalid render request.'
+      });
+    }
+  }
+);
+
+// Check task status.
+app.get(
+  '/renders/:taskId',
+  requireWorkerSecret,
+  async (req, res) => {
+    try {
+      const { taskId } = req.params;
+
+      if (!validateTaskId(taskId)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid render task ID.'
+        });
+      }
+
+      const job = await getJob(taskId);
+
+      if (!job) {
+        return res.status(404).json({
+          success: false,
+          message: 'Render task not found.'
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        taskId: job.taskId,
+        status: job.status,
+        progress: Number(job.progress) || 0,
+        storageKey: job.storageKey || null,
+        output: job.output || null,
+        error: job.error || null,
+        createdAt: job.createdAt,
+        updatedAt: job.updatedAt,
+        completedAt: job.completedAt || null
+      });
+    } catch (error) {
+      console.error(
+        'Render status error:',
+        error.message
+      );
+
+      return res.status(500).json({
+        success: false,
+        message: 'Unable to retrieve render status.'
+      });
+    }
+  }
+);
+
+// Download completed video.
+app.get(
+  '/renders/:taskId/download',
+  requireWorkerSecret,
+  async (req, res) => {
+    try {
+      const { taskId } = req.params;
+
+      if (!validateTaskId(taskId)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid render task ID.'
+        });
+      }
+
+      const job = await getJob(taskId);
+
+      if (!job) {
+        return res.status(404).json({
+          success: false,
+          message: 'Render task not found.'
+        });
+      }
+
+      if (
+        job.status !== 'Completed' ||
+        !job.storageKey
+      ) {
+        return res.status(409).json({
+          success: false,
+          message: 'The rendered video is not ready.'
+        });
+      }
+
+      const userId = String(
+        job.payload && job.payload.userId || ''
+      );
+
+      const expectedPrefix =
+        `${getSafeUserId(userId)}/exports/`;
+
+      if (
+        !userId ||
+        !job.storageKey.startsWith(expectedPrefix) ||
+        job.storageKey.includes('..') ||
+        job.storageKey.includes('\\')
+      ) {
+        return res.status(403).json({
+          success: false,
+          message: 'Invalid render output storage key.'
+        });
+      }
+
+      const store = getMediaStore();
+
+      const data = await store.get(job.storageKey, {
+        type: 'arrayBuffer'
+      });
+
+      if (!data) {
+        return res.status(404).json({
+          success: false,
+          message: 'Rendered video file was not found.'
+        });
+      }
+
+      const buffer = Buffer.from(data);
+
+      if (!buffer.length) {
+        return res.status(404).json({
+          success: false,
+          message: 'Rendered video file is empty.'
+        });
+      }
+
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Length', buffer.length);
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${taskId}.mp4"`
+      );
+      res.setHeader('Cache-Control', 'private, no-store');
+
+      return res.status(200).send(buffer);
+    } catch (error) {
+      console.error(
+        'Render download error:',
+        error.message
+      );
+
+      return res.status(500).json({
+        success: false,
+        message: 'Unable to download rendered video.'
+      });
+    }
+  }
+);
+
+// Handle invalid JSON and unexpected errors.
+app.use((error, req, res, next) => {
+  console.error(
+    'Render worker error:',
+    error.message
+  );
+
+  if (res.headersSent) {
+    return next(error);
+  }
+
+  return res.status(500).json({
+    success: false,
+    message: 'An internal rendering error occurred.'
+  });
+});
+
+const server = app.listen(PORT, '0.0.0.0', () => {
+  console.log(
+    `Flow AI Render Worker listening on port ${PORT}`
+  );
+
+  recoverPendingRenders();
+});
+
+// Retry recovery if Netlify storage is temporarily unavailable at startup.
+const recoveryTimer = setInterval(() => {
+  recoverPendingRenders();
+}, RECOVERY_INTERVAL);
+
+if (typeof recoveryTimer.unref === 'function') {
+  recoveryTimer.unref();
+}
+
+module.exports = {
+  app,
+  server,
+  executeRender,
+  recoverPendingRenders
 };
