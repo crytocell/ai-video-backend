@@ -1,126 +1,128 @@
 
+'use strict';
+
 const {
-  validateScriptRequest,
-  buildScriptPrompt,
-  normalizeScript
+  generateScript
 } = require('./scriptEngine');
 
-const SCRIPT_TIMEOUT_MS = 120000;
+const {
+  createStoryboard,
+  getStoryboard
+} = require('./storyboardEngine');
 
-function createServiceError(message, statusCode = 503) {
-  const error = new Error(message);
-  error.statusCode = statusCode;
-  return error;
-}
+// ============================================
+// CONFIGURATION
+// ============================================
 
-function extractText(result) {
-  if (typeof result === 'string') {
-    return result;
+const MAX_PROJECT_ID_LENGTH = 100;
+
+// ============================================
+// VALIDATION
+// ============================================
+
+function validateIdentifiers({ userId, projectId }) {
+  if (
+    typeof userId !== 'string' ||
+    !userId.trim()
+  ) {
+    throw new Error('A valid user ID is required.');
   }
 
-  if (typeof result?.text === 'string') {
-    return result.text;
-  }
-
-  if (typeof result?.content === 'string') {
-    return result.content;
-  }
-
-  if (typeof result?.output === 'string') {
-    return result.output;
-  }
-
-  throw createServiceError(
-    'The text provider returned an unsupported response format.',
-    502
-  );
-}
-
-async function generateScreenplay(input, textProvider) {
-  const request = validateScriptRequest(input);
-  const prompt = buildScriptPrompt(request);
-
-  if (!textProvider || typeof textProvider.generateText !== 'function') {
-    throw createServiceError(
-      'No text-generation provider is connected yet.'
-    );
-  }
-
-  const controller = new AbortController();
-
-  const timeout = setTimeout(
-    () => controller.abort(),
-    SCRIPT_TIMEOUT_MS
-  );
-
-  try {
-    const result = await textProvider.generateText({
-      system: prompt.system,
-      prompt: prompt.user,
-      responseFormat: 'json',
-      signal: controller.signal
-    });
-
-    const text = extractText(result);
-
-    const screenplay = normalizeScript(text, request);
-
-    return {
-      success: true,
-      stage: 'screenplay',
-      provider: textProvider.name || 'configured-text-provider',
-      screenplay,
-      generatedAt: new Date().toISOString()
-    };
-  } catch (error) {
-    if (error.name === 'AbortError') {
-      throw createServiceError(
-        'Screenplay generation timed out. Please try again.',
-        504
-      );
-    }
-
-    if (error.statusCode) {
-      throw error;
-    }
-
-    throw createServiceError(
-      'Unable to generate the screenplay right now.',
-      502
-    );
-  } finally {
-    clearTimeout(timeout);
+  if (
+    typeof projectId !== 'string' ||
+    !projectId.trim() ||
+    projectId.length > MAX_PROJECT_ID_LENGTH
+  ) {
+    throw new Error('A valid project ID is required.');
   }
 }
 
-async function createProductionPlan(input, textProvider) {
-  const result = await generateScreenplay(input, textProvider);
+// ============================================
+// CREATE VIDEO PLAN
+// ============================================
 
-  const screenplay = result.screenplay;
+async function createVideoPlan({
+  userId,
+  projectId,
+  idea,
+  genre = 'Cinematic',
+  targetDuration = 20,
+  sceneCount = 4,
+  characters = [],
+  additionalInstructions = '',
+  signal
+} = {}) {
+  validateIdentifiers({ userId, projectId });
+
+  // Step 1: Generate screenplay.
+  const screenplay = await generateScript({
+    idea,
+    genre,
+    targetDuration,
+    sceneCount,
+    characters,
+    additionalInstructions,
+    signal
+  });
+
+  // Step 2: Convert screenplay scenes into
+  // the format accepted by storyboardEngine.
+  const scenes = screenplay.scenes.map(scene => ({
+    name: scene.name,
+    description: scene.description,
+    prompt: scene.prompt,
+    duration: scene.duration
+  }));
+
+  // Step 3: Save the storyboard.
+  const storyboard = await createStoryboard({
+    userId,
+    projectId,
+    scenes
+  });
 
   return {
     success: true,
-    screenplay,
-    productionPlan: {
-      totalScenes: screenplay.scenes.length,
-      targetDuration: screenplay.duration,
-      actualSceneDuration: screenplay.actualSceneDuration,
-      aspectRatio: screenplay.aspectRatio,
-      scenes: screenplay.scenes.map(scene => ({
-        sceneNumber: scene.sceneNumber,
-        duration: scene.duration,
-        characters: scene.characters,
-        videoPrompt: scene.videoPrompt,
-        dialogue: scene.dialogue,
-        soundEffects: scene.soundEffects,
-        music: scene.music
-      }))
+    projectId,
+    screenplay: {
+      title: screenplay.title,
+      description: screenplay.description,
+      genre: screenplay.genre,
+      totalDuration: screenplay.totalDuration,
+      sceneCount: screenplay.scenes.length,
+      scenes: screenplay.scenes
     },
-    generatedAt: result.generatedAt
+    storyboard
   };
 }
 
+// ============================================
+// GET EXISTING VIDEO PLAN
+// ============================================
+
+async function getVideoPlan({
+  userId,
+  projectId
+} = {}) {
+  validateIdentifiers({ userId, projectId });
+
+  const storyboard = await getStoryboard({
+    userId,
+    projectId
+  });
+
+  return {
+    success: true,
+    projectId,
+    storyboard
+  };
+}
+
+// ============================================
+// EXPORTS
+// ============================================
+
 module.exports = {
-  generateScreenplay,
-  createProductionPlan
+  createVideoPlan,
+  getVideoPlan
 };
