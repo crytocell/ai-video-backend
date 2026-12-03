@@ -31,6 +31,13 @@ const TERMINAL_STATUSES = [
   'Cancelled'
 ];
 
+function isTerminal(job) {
+  return Boolean(
+    job &&
+    TERMINAL_STATUSES.includes(job.status)
+  );
+}
+
 // ============================================
 // JOB FAILURE HANDLING
 // ============================================
@@ -47,40 +54,34 @@ async function handleJobFailure(job, error) {
       console.error(
         `Cannot handle failure for missing job ${job.id}.`
       );
-
       return;
     }
 
-    // Never overwrite a job that has already finished.
-    if (TERMINAL_STATUSES.includes(latestJob.status)) {
+    if (isTerminal(latestJob)) {
       return;
     }
 
-    // Provider jobs may still be running remotely.
-    // Keep them Processing so their monitor can finish them.
+    // Remote provider jobs remain Processing
+    // so their status monitors can finish them.
     if (latestJob.providerTaskId) {
       await jobQueue.updateJob(job.id, {
         status: 'Processing',
         error: message
       });
-
       return;
     }
 
-    // Render submissions use the original Flow job ID
-    // as their idempotency key.
-    //
-    // If submission succeeded but saving the provider
-    // task ID failed, retrying the same job is safe:
-    // the render worker should return the existing task.
+    // Render submission is idempotent using the
+    // original Flow job ID.
     if (
-      String(latestJob.jobType || '').toLowerCase().trim() === 'render'
+      String(latestJob.jobType || '')
+        .toLowerCase()
+        .trim() === 'render'
     ) {
       await jobQueue.updateJob(job.id, {
         status: 'Queued',
         error: message
       });
-
       return;
     }
 
@@ -128,6 +129,12 @@ async function processVoiceQueueJob(job) {
     );
   }
 
+  const latestJob = await jobQueue.getJob(job.id);
+
+  if (isTerminal(latestJob)) {
+    return result;
+  }
+
   const firstAsset = result.audioAssets[0];
 
   await jobQueue.updateJob(job.id, {
@@ -158,6 +165,12 @@ async function processScriptQueueJob(job) {
     throw new Error(
       'Script processing returned no script.'
     );
+  }
+
+  const latestJob = await jobQueue.getJob(job.id);
+
+  if (isTerminal(latestJob)) {
+    return result;
   }
 
   await jobQueue.updateJob(job.id, {
@@ -195,6 +208,12 @@ async function processLipSyncQueueJob(job) {
     );
   }
 
+  const latestJob = await jobQueue.getJob(job.id);
+
+  if (isTerminal(latestJob)) {
+    return result;
+  }
+
   await jobQueue.updateJob(job.id, {
     status: 'Completed',
     progress: 100,
@@ -215,11 +234,30 @@ async function processLipSyncQueueJob(job) {
 // ============================================
 
 async function processRenderQueueJob(job) {
+  const latestJob = await jobQueue.getJob(job.id);
+
+  if (isTerminal(latestJob)) {
+    return {
+      success: true,
+      skipped: true,
+      reason: 'JOB_ALREADY_TERMINAL'
+    };
+  }
+
+  if (latestJob.providerTaskId) {
+    return {
+      success: true,
+      skipped: true,
+      reason: 'RENDER_TASK_ALREADY_SUBMITTED',
+      taskId: latestJob.providerTaskId
+    };
+  }
+
   const result = await createRenderJob({
-    ...(job.inputPayload || {}),
-    userId: job.userId,
-    projectId: job.projectId,
-    jobId: job.id
+    ...(latestJob.inputPayload || {}),
+    userId: latestJob.userId,
+    projectId: latestJob.projectId,
+    jobId: latestJob.id
   });
 
   if (!result || !result.taskId) {
@@ -228,15 +266,26 @@ async function processRenderQueueJob(job) {
     );
   }
 
+  const currentJob = await jobQueue.getJob(job.id);
+
+  if (isTerminal(currentJob)) {
+    return {
+      success: true,
+      skipped: true,
+      reason: 'JOB_BECAME_TERMINAL',
+      taskId: result.taskId
+    };
+  }
+
   await jobQueue.updateJob(job.id, {
     status: 'Processing',
-    provider: result.provider || job.provider,
+    provider: result.provider || currentJob.provider,
     providerTaskId: result.taskId,
     progress: 5,
     workerHeartbeatAt: new Date().toISOString(),
     error: null,
     outputPayload: {
-      ...(job.outputPayload || {}),
+      ...(currentJob.outputPayload || {}),
       renderTaskId: result.taskId
     }
   });
@@ -284,7 +333,10 @@ async function dispatchJob(job) {
 async function processNextJob() {
   const queuedJobs = await jobQueue.getQueuedJobs(1);
 
-  if (!Array.isArray(queuedJobs) || queuedJobs.length === 0) {
+  if (
+    !Array.isArray(queuedJobs) ||
+    queuedJobs.length === 0
+  ) {
     return {
       processed: false,
       reason: 'NO_QUEUED_JOBS'
@@ -318,7 +370,6 @@ async function processNextJob() {
 
   try {
     await jobQueue.incrementAttempt(job.id);
-
     await jobQueue.heartbeat(job.id);
 
     const result = await dispatchJob(job);
