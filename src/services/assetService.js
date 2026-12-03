@@ -1,44 +1,37 @@
 
 'use strict';
 
-const { getTable, TABLES } = require('../config/database');
+const {
+  getTable,
+  TABLES
+} = require('../config/database');
 
-const ALLOWED_ASSET_TYPES = Object.freeze([
+const ALLOWED_ASSET_TYPES = [
   'video',
   'image',
   'audio',
   'thumbnail',
   'export'
-]);
+];
 
-function requiredString(value, fieldName) {
-  if (typeof value !== 'string' || !value.trim()) {
-    throw new Error(`${fieldName} is required.`);
-  }
-
-  return value.trim();
+function getAssetsTable() {
+  return getTable(TABLES.GENERATED_ASSETS);
 }
 
-function optionalString(value) {
-  if (value === undefined || value === null || value === '') {
-    return undefined;
-  }
-
-  return String(value);
+function escapeFormula(value) {
+  return String(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'");
 }
 
-function optionalNumber(value, fieldName) {
+function parseNumber(value) {
   if (value === undefined || value === null || value === '') {
-    return undefined;
+    return null;
   }
 
   const number = Number(value);
 
-  if (!Number.isFinite(number) || number < 0) {
-    throw new Error(`${fieldName} must be a valid non-negative number.`);
-  }
-
-  return number;
+  return Number.isFinite(number) ? number : null;
 }
 
 function formatAsset(record) {
@@ -58,105 +51,200 @@ function formatAsset(record) {
     fileUrl: fields.FileUrl || null,
     storageKey: fields.StorageKey || null,
     contentType: fields.ContentType || null,
-    fileSize: fields.FileSize || 0,
-    duration: fields.Duration ?? null,
+    fileSize: parseNumber(fields.FileSize),
+    duration: parseNumber(fields.Duration),
     provider: fields.Provider || null,
     createdAt: fields.CreatedAt || null
   };
 }
 
-async function createGeneratedAsset({
-  name,
-  userId,
-  projectId,
-  jobId,
-  sceneId,
-  characterId,
-  type,
-  fileUrl,
-  storageKey,
-  contentType,
-  fileSize,
-  duration,
-  provider
-}) {
-  const assetName = requiredString(name, 'Asset name');
-  const ownerId = requiredString(userId, 'User ID');
-  const assetType = requiredString(type, 'Asset type').toLowerCase();
-
-  if (!ALLOWED_ASSET_TYPES.includes(assetType)) {
-    throw new Error('Unsupported asset type.');
-  }
-
+function buildAssetFields(input) {
   const fields = {
-    Name: assetName,
-    UserId: ownerId,
-    Type: assetType,
+    Name: input.name,
+    UserId: String(input.userId),
+    Type: input.type,
     CreatedAt: new Date().toISOString()
   };
 
   const optionalFields = {
-    ProjectId: optionalString(projectId),
-    JobId: optionalString(jobId),
-    SceneId: optionalString(sceneId),
-    CharacterId: optionalString(characterId),
-    FileUrl: optionalString(fileUrl),
-    StorageKey: optionalString(storageKey),
-    ContentType: optionalString(contentType),
-    Provider: optionalString(provider),
-    FileSize: optionalNumber(fileSize, 'File size'),
-    Duration: optionalNumber(duration, 'Duration')
+    ProjectId: input.projectId,
+    JobId: input.jobId,
+    SceneId: input.sceneId,
+    CharacterId: input.characterId,
+    FileUrl: input.fileUrl,
+    StorageKey: input.storageKey,
+    ContentType: input.contentType,
+    FileSize: input.fileSize,
+    Duration: input.duration,
+    Provider: input.provider
   };
 
-  for (const [key, value] of Object.entries(optionalFields)) {
-    if (value !== undefined) {
-      fields[key] = value;
+  for (const [field, value] of Object.entries(optionalFields)) {
+    if (value !== undefined && value !== null && value !== '') {
+      fields[field] = value;
     }
   }
 
-  const table = getTable(TABLES.GENERATED_ASSETS);
+  return fields;
+}
 
-  const record = await table.create([
-    { fields }
-  ]);
+function validateAsset(input) {
+  if (!input || typeof input !== 'object') {
+    throw new Error('Asset information is required.');
+  }
 
-  return formatAsset(record[0]);
+  if (!input.name || !String(input.name).trim()) {
+    throw new Error('Asset name is required.');
+  }
+
+  if (!input.userId) {
+    throw new Error('User ID is required.');
+  }
+
+  if (!ALLOWED_ASSET_TYPES.includes(input.type)) {
+    throw new Error('Unsupported asset type.');
+  }
+
+  if (
+    input.fileSize !== undefined &&
+    input.fileSize !== null &&
+    (!Number.isFinite(Number(input.fileSize)) ||
+      Number(input.fileSize) < 0)
+  ) {
+    throw new Error('Invalid asset file size.');
+  }
+
+  if (
+    input.duration !== undefined &&
+    input.duration !== null &&
+    (!Number.isFinite(Number(input.duration)) ||
+      Number(input.duration) < 0)
+  ) {
+    throw new Error('Invalid asset duration.');
+  }
 }
 
 async function getAssetById(assetId) {
-  const id = requiredString(assetId, 'Asset ID');
+  if (!assetId) {
+    throw new Error('Asset ID is required.');
+  }
 
-  const table = getTable(TABLES.GENERATED_ASSETS);
-  const record = await table.find(id);
+  const record = await getAssetsTable().find(assetId);
 
   return formatAsset(record);
 }
 
-async function createAssets(records) {
-  if (!Array.isArray(records) || records.length === 0) {
-    return [];
+async function getAssetsByJobId(jobId) {
+  if (!jobId) {
+    throw new Error('Job ID is required.');
   }
 
-  const created = [];
+  const records = await getAssetsTable().select({
+    filterByFormula:
+      `{JobId}='${escapeFormula(jobId)}'`,
+    sort: [
+      {
+        field: 'CreatedAt',
+        direction: 'asc'
+      }
+    ]
+  }).all();
 
-  // Airtable batch creation supports up to 10 records per request.
-  for (let index = 0; index < records.length; index += 10) {
-    const batch = records.slice(index, index + 10);
+  return records.map(formatAsset);
+}
 
-    const results = await Promise.all(
-      batch.map((asset) => createGeneratedAsset(asset))
+async function findGeneratedAsset({
+  jobId,
+  type,
+  name
+} = {}) {
+  if (!jobId) {
+    throw new Error('Job ID is required for asset lookup.');
+  }
+
+  const conditions = [
+    `{JobId}='${escapeFormula(jobId)}'`
+  ];
+
+  if (type) {
+    conditions.push(
+      `{Type}='${escapeFormula(type)}'`
+    );
+  }
+
+  if (name) {
+    conditions.push(
+      `{Name}='${escapeFormula(name)}'`
+    );
+  }
+
+  const formula = conditions.length === 1
+    ? conditions[0]
+    : `AND(${conditions.join(',')})`;
+
+  const records = await getAssetsTable().select({
+    filterByFormula: formula,
+    maxRecords: 1
+  }).firstPage();
+
+  return records.length
+    ? formatAsset(records[0])
+    : null;
+}
+
+async function createGeneratedAsset(input) {
+  validateAsset(input);
+
+  const table = getAssetsTable();
+
+  // Reuse an existing asset when a retry attempts to
+  // register the same named asset for the same job.
+  if (input.jobId) {
+    const existing = await findGeneratedAsset({
+      jobId: input.jobId,
+      type: input.type,
+      name: input.name
+    });
+
+    if (existing) {
+      return existing;
+    }
+  }
+
+  const record = await table.create(
+    buildAssetFields(input)
+  );
+
+  return formatAsset(record);
+}
+
+async function createAssets(inputs = []) {
+  if (!Array.isArray(inputs)) {
+    throw new Error('Assets must be supplied as an array.');
+  }
+
+  const results = [];
+
+  // Keep batches small to avoid overwhelming Airtable.
+  for (let index = 0; index < inputs.length; index += 10) {
+    const batch = inputs.slice(index, index + 10);
+
+    const created = await Promise.all(
+      batch.map(createGeneratedAsset)
     );
 
-    created.push(...results);
+    results.push(...created);
   }
 
-  return created;
+  return results;
 }
 
 module.exports = {
   ALLOWED_ASSET_TYPES,
   createGeneratedAsset,
   getAssetById,
+  getAssetsByJobId,
+  findGeneratedAsset,
   createAssets,
   formatAsset
 };
