@@ -9,9 +9,9 @@ const rateLimit = require('express-rate-limit');
 const env = require('./config/env');
 const { checkDatabase } = require('./config/database');
 
-// ============================================
+// ==========================================
 // ROUTES
-// ============================================
+// ==========================================
 
 const authRoutes = require('./routes/authRoutes');
 const projectRoutes = require('./routes/projectRoutes');
@@ -22,29 +22,20 @@ const voiceRoutes = require('./routes/voiceRoutes');
 const gpuRoutes = require('./routes/gpuRoutes');
 const adminRoutes = require('./routes/adminRoutes');
 
-// ============================================
-// ERROR HANDLERS
-// ============================================
+const assetRoutes = require('./routes/assetRoutes');
+const mediaRoutes = require('./routes/mediaRoutes');
+const mediaRetrievalRoutes = require('./routes/mediaRetrievalRoutes');
 
-const {
-  notFound,
-  errorHandler
-} = require('./middleware/errorHandler');
-
-// ============================================
-// APP INITIALIZATION
-// ============================================
+// ==========================================
+// MIDDLEWARE
+// ==========================================
 
 const app = express();
 
-app.set('trust proxy', 1);
-
-// ============================================
-// CORS CONFIGURATION
-// ============================================
+app.disable('x-powered-by');
 
 const allowedOrigins = [
-  process.env.APP_URL,
+  env.APP_URL,
   'http://localhost:8888',
   'http://localhost:3000',
   'http://localhost:7700',
@@ -55,7 +46,8 @@ const allowedOrigins = [
 
 app.use(cors({
   origin(origin, callback) {
-    // Allow server-to-server and local non-browser requests.
+    // Allow requests without an Origin header, such as
+    // server-to-server and command-line requests.
     if (!origin) {
       return callback(null, true);
     }
@@ -64,11 +56,8 @@ app.use(cors({
       return callback(null, true);
     }
 
-    return callback(
-      new Error('Origin not allowed by CORS.')
-    );
+    return callback(new Error('Origin not allowed by CORS.'));
   },
-
   methods: [
     'GET',
     'POST',
@@ -77,31 +66,20 @@ app.use(cors({
     'DELETE',
     'OPTIONS'
   ],
-
   allowedHeaders: [
     'Content-Type',
     'Authorization',
     'X-Requested-With',
     'X-Worker-Secret'
   ],
-
-  credentials: true,
-  optionsSuccessStatus: 204
+  credentials: true
 }));
-
-// ============================================
-// SECURITY
-// ============================================
 
 app.use(helmet({
   crossOriginResourcePolicy: {
     policy: 'cross-origin'
   }
 }));
-
-// ============================================
-// BODY PARSING
-// ============================================
 
 app.use(express.json({
   limit: '2mb'
@@ -112,16 +90,15 @@ app.use(express.urlencoded({
   limit: '2mb'
 }));
 
-// ============================================
-// GENERAL API RATE LIMIT
-// ============================================
+// ==========================================
+// RATE LIMITING
+// ==========================================
 
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 200,
   standardHeaders: true,
   legacyHeaders: false,
-
   message: {
     success: false,
     message: 'Too many requests. Please try again later.'
@@ -130,84 +107,162 @@ const apiLimiter = rateLimit({
 
 app.use('/api', apiLimiter);
 
-// ============================================
+// ==========================================
 // ROOT
-// ============================================
+// ==========================================
 
 app.get('/', (req, res) => {
   res.status(200).json({
     success: true,
     name: 'Flow AI Studio API',
     version: '1.0.0',
-    status: 'Running'
+    status: 'running',
+    mode: 'free',
+    endpoints: {
+      health: '/api/health',
+      database: '/api/health/database'
+    }
   });
 });
 
-// ============================================
+// ==========================================
 // HEALTH CHECK
-// ============================================
+// ==========================================
 
 app.get('/api/health', (req, res) => {
   res.status(200).json({
     success: true,
     status: 'healthy',
     service: 'Flow AI Studio API',
+    environment: env.NODE_ENV,
     timestamp: new Date().toISOString()
   });
 });
 
-// ============================================
+// ==========================================
 // DATABASE HEALTH CHECK
-// ============================================
+// ==========================================
 
 app.get('/api/health/database', async (req, res, next) => {
   try {
     await checkDatabase();
 
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
-      database: 'connected',
-      timestamp: new Date().toISOString()
+      database: 'connected'
     });
   } catch (error) {
-    next(error);
+    return res.status(503).json({
+      success: false,
+      database: 'unavailable',
+      message: 'Database connection check failed.'
+    });
   }
 });
 
-// ============================================
-// API ROUTES
-// ============================================
+// ==========================================
+// AUTHENTICATION
+// ==========================================
 
 app.use('/api/auth', authRoutes);
 
+// ==========================================
+// PROJECTS
+// ==========================================
+
 app.use('/api/projects', projectRoutes);
+
+// ==========================================
+// CHARACTERS
+// ==========================================
 
 app.use('/api/characters', characterRoutes);
 
+// ==========================================
+// SCRIPT GENERATION
+// ==========================================
+
 app.use('/api/scripts', scriptRoutes);
+
+// ==========================================
+// VIDEO GENERATION
+// ==========================================
 
 app.use('/api/videos', videoRoutes);
 
+// ==========================================
+// VOICE GENERATION
+// ==========================================
+
 app.use('/api/voices', voiceRoutes);
+
+// ==========================================
+// GPU PROVIDERS
+// ==========================================
 
 app.use('/api/gpu', gpuRoutes);
 
+// ==========================================
+// GENERATED ASSETS
+// ==========================================
+
+app.use('/api/assets', assetRoutes);
+
+// ==========================================
+// MEDIA UPLOAD AND MANAGEMENT
+// ==========================================
+
+app.use('/api/media', mediaRoutes);
+
+// ==========================================
+// PRIVATE MEDIA RETRIEVAL
+// ==========================================
+
+app.use('/api/media', mediaRetrievalRoutes);
+
+// ==========================================
+// ADMINISTRATION
+// ==========================================
+
 app.use('/api/admin', adminRoutes);
 
-// ============================================
+// ==========================================
 // 404 HANDLER
-// ============================================
+// ==========================================
 
-app.use(notFound);
+app.use((req, res) => {
+  return res.status(404).json({
+    success: false,
+    message: 'API endpoint not found.',
+    path: req.originalUrl
+  });
+});
 
-// ============================================
+// ==========================================
 // GLOBAL ERROR HANDLER
-// ============================================
+// ==========================================
 
-app.use(errorHandler);
+app.use((error, req, res, next) => {
+  if (res.headersSent) {
+    return next(error);
+  }
 
-// ============================================
+  const statusCode = error.status || error.statusCode || 500;
+
+  if (statusCode >= 500) {
+    console.error('API Error:', error);
+  }
+
+  return res.status(statusCode).json({
+    success: false,
+    message: statusCode >= 500
+      ? 'An unexpected server error occurred.'
+      : error.message || 'Request failed.'
+  });
+});
+
+// ==========================================
 // EXPORT
-// ============================================
+// ==========================================
 
 module.exports = app;
