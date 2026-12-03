@@ -1,110 +1,134 @@
 
-const MAX_VIDEO_SIZE = 100 * 1024 * 1024;
-const TIMEOUT_MS = 300000;
+'use strict';
 
-function getWorkerConfig() {
-  const endpoint = process.env.LIPSYNC_WORKER_URL;
-  const secret = process.env.WORKER_SECRET;
+const env = require('../../config/env');
 
-  if (!endpoint) {
-    const error = new Error('Lip-sync worker is not configured.');
-    error.statusCode = 503;
-    throw error;
+const DEFAULT_TIMEOUT_MS = 180000;
+const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 20 * 1024 * 1024;
+
+function getWorkerUrl() {
+  const url = env.LIPSYNC_WORKER_URL;
+
+  if (!url) {
+    throw new Error('LIPSYNC_WORKER_URL is not configured.');
   }
 
-  let url;
-
-  try {
-    url = new URL(endpoint);
-  } catch {
-    throw new Error('Lip-sync worker URL is invalid.');
-  }
-
-  if (url.protocol !== 'https:' && url.hostname !== 'localhost') {
-    throw new Error('Lip-sync worker must use HTTPS.');
-  }
-
-  return {
-    endpoint: url.toString(),
-    secret
-  };
+  return url.replace(/\/+$/, '');
 }
 
-async function synchronize(input) {
-  const config = getWorkerConfig();
+function getHeaders() {
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json'
+  };
+
+  if (env.WORKER_SECRET) {
+    headers['X-Worker-Secret'] = env.WORKER_SECRET;
+  }
+
+  return headers;
+}
+
+async function readResponse(response) {
+  const text = await response.text();
+
+  let data;
+
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    throw new Error('Lip-sync worker returned invalid JSON.');
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      data.message ||
+      data.error ||
+      `Lip-sync worker failed with HTTP ${response.status}.`
+    );
+  }
+
+  return data;
+}
+
+function validateInput(input) {
+  if (!Buffer.isBuffer(input.video)) {
+    throw new Error('Video must be a Buffer.');
+  }
+
+  if (!Buffer.isBuffer(input.audio)) {
+    throw new Error('Audio must be a Buffer.');
+  }
+
+  if (input.video.length > MAX_VIDEO_BYTES) {
+    throw new Error('Video exceeds the 100 MB limit.');
+  }
+
+  if (input.audio.length > MAX_AUDIO_BYTES) {
+    throw new Error('Audio exceeds the 20 MB limit.');
+  }
+
+  if (!input.characterId) {
+    throw new Error('Character ID is required.');
+  }
+}
+
+async function synchronize(input = {}) {
+  validateInput(input);
 
   const controller = new AbortController();
 
   const timeout = setTimeout(
     () => controller.abort(),
-    TIMEOUT_MS
+    Number(env.PROVIDER_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS
   );
 
   try {
-    const headers = {
-      'Content-Type': 'application/json'
-    };
+    const response = await fetch(
+      `${getWorkerUrl()}/lipsync`,
+      {
+        method: 'POST',
+        headers: getHeaders(),
+        signal: controller.signal,
 
-    if (config.secret) {
-      headers['X-Worker-Secret'] = config.secret;
-    }
+        body: JSON.stringify({
+          videoBase64: input.video.toString('base64'),
+          videoContentType: input.videoContentType,
 
-    const response = await fetch(config.endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        audioBase64: input.audio.toString('base64'),
-        audioContentType: input.audioContentType,
-        videoBase64: input.video.toString('base64'),
-        videoContentType: input.videoContentType,
-        characterId: input.characterId,
-        options: input.options
-      }),
-      signal: controller.signal,
-      redirect: 'error'
-    });
+          audioBase64: input.audio.toString('base64'),
+          audioContentType: input.audioContentType,
 
-    if (!response.ok) {
-      const error = new Error(
-        `Lip-sync worker returned HTTP ${response.status}.`
+          characterId: input.characterId,
+
+          options: input.options || {}
+        })
+      }
+    );
+
+    const data = await readResponse(response);
+
+    if (!data.videoBase64) {
+      throw new Error(
+        'Lip-sync worker did not return videoBase64.'
       );
-
-      error.statusCode = response.status === 429 ? 429 : 502;
-      throw error;
-    }
-
-    const data = await response.json();
-
-    if (!data.success || typeof data.videoBase64 !== 'string') {
-      throw new Error('Lip-sync worker returned an invalid response.');
     }
 
     const video = Buffer.from(data.videoBase64, 'base64');
 
-    if (!video.length || video.length > MAX_VIDEO_SIZE) {
+    if (!video.length || video.length > MAX_VIDEO_BYTES) {
       throw new Error('Lip-sync worker returned an invalid video size.');
     }
 
-    if (video.toString('base64') !== data.videoBase64.replace(/\s/g, '')) {
-      throw new Error('Lip-sync worker returned invalid video encoding.');
-    }
-
-    const contentType = data.contentType || 'video/mp4';
-
-    if (!['video/mp4', 'video/webm'].includes(contentType)) {
-      throw new Error('Lip-sync worker returned an unsupported video format.');
-    }
-
     return {
+      success: true,
       video,
-      contentType,
-      provider: data.provider || 'configured-lipsync-worker'
+      contentType: data.contentType || 'video/mp4',
+      provider: data.provider || 'lipsync-worker'
     };
   } catch (error) {
     if (error.name === 'AbortError') {
-      const timeoutError = new Error('Lip-sync generation timed out.');
-      timeoutError.statusCode = 504;
-      throw timeoutError;
+      throw new Error('Lip-sync worker request timed out.');
     }
 
     throw error;
