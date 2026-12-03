@@ -1,229 +1,343 @@
 
-// src/services/videoGeneration.js
+'use strict';
 
-const { getTable } = require('../config/database');
-const ltx = require('../providers/video/huggingfaceLtx');
+const { getJob, updateJob } = require('./jobQueue');
+const { selectGpuProvider } = require('./gpuManager');
 
-const MIN_DURATION = 3;
-const MAX_DURATION = 8.5;
+const huggingfaceLtx = require('../providers/video/huggingfaceLtx');
+const lightningWorker = require('../providers/video/lightningWorker');
 
-const ALLOWED_RATIOS = [
-  '1280:720',
-  '720:1280',
-  '960:960'
-];
+const MAX_VIDEO_DURATION = 30;
+const MAX_SCENE_DURATION = 8.5;
 
-const publicJob = (job) => ({
-  id: job.id,
-  status: job.get('Status'),
-  progress: Number(job.get('Progress')) || 0,
-  duration: Number(job.get('Duration')) || 0,
-  videoUrl: job.get('VideoUrl') || null,
-  error: job.get('Error') || null
-});
+const PROVIDERS = {
+  huggingface: huggingfaceLtx,
+  'huggingface-ltx': huggingfaceLtx,
+  ltx: huggingfaceLtx,
+  lightning: lightningWorker,
+  'lightning-worker': lightningWorker
+};
 
-const findJob = async (jobId, userId) => {
+// ============================================
+// HELPERS
+// ============================================
+
+function normalizeProviderName(provider) {
+  if (typeof provider === 'string') {
+    return provider.toLowerCase();
+  }
+
+  if (provider && typeof provider === 'object') {
+    return String(
+      provider.name ||
+      provider.id ||
+      provider.key ||
+      provider.provider ||
+      ''
+    ).toLowerCase();
+  }
+
+  return '';
+}
+
+function normalizePayload(job) {
+  let payload = job.payload || {};
+
+  if (typeof payload === 'string') {
+    try {
+      payload = JSON.parse(payload);
+    } catch {
+      payload = {};
+    }
+  }
+
+  return {
+    ...payload,
+    prompt: job.prompt || payload.prompt || '',
+    model: job.model || payload.model || undefined,
+    duration: Number(job.duration || payload.duration || 5),
+    aspectRatio: job.aspectRatio || payload.aspectRatio || '16:9',
+    projectId: job.projectId,
+    sceneId: job.sceneId,
+    jobId: job.id,
+    userId: job.userId
+  };
+}
+
+function validateVideoPayload(payload) {
+  if (
+    typeof payload.prompt !== 'string' ||
+    !payload.prompt.trim()
+  ) {
+    return 'A video generation prompt is required.';
+  }
+
+  if (payload.prompt.length > 5000) {
+    return 'Video prompt must not exceed 5000 characters.';
+  }
+
+  if (
+    !Number.isFinite(payload.duration) ||
+    payload.duration <= 0 ||
+    payload.duration > MAX_SCENE_DURATION
+  ) {
+    return `Individual generated clips must be no longer than ${MAX_SCENE_DURATION} seconds.`;
+  }
+
+  if (
+    !['16:9', '9:16', '1:1'].includes(payload.aspectRatio)
+  ) {
+    return 'Unsupported video aspect ratio.';
+  }
+
+  return null;
+}
+
+function getProviderModule(providerName) {
+  return PROVIDERS[providerName] || null;
+}
+
+function getSubmissionFunction(providerModule) {
+  if (!providerModule) {
+    return null;
+  }
+
+  const possibleNames = [
+    'submitVideo',
+    'generateVideo',
+    'textToVideo',
+    'submitTextToVideo',
+    'createVideo'
+  ];
+
+  for (const name of possibleNames) {
+    if (typeof providerModule[name] === 'function') {
+      return providerModule[name].bind(providerModule);
+    }
+  }
+
+  return null;
+}
+
+function normalizeSubmission(result) {
+  if (!result || typeof result !== 'object') {
+    return null;
+  }
+
+  const taskId =
+    result.taskId ||
+    result.providerTaskId ||
+    result.id ||
+    result.requestId ||
+    null;
+
+  if (!taskId) {
+    return null;
+  }
+
+  return {
+    taskId: String(taskId),
+    status: result.status || 'Processing',
+    progress: Number(result.progress) || 0,
+    output: result.output || result
+  };
+}
+
+// ============================================
+// VIDEO JOB PROCESSOR
+// Called by jobWorker.js
+// ============================================
+
+async function processVideoJob(jobId) {
+  if (!jobId) {
+    return {
+      success: false,
+      error: 'A generation job ID is required.'
+    };
+  }
+
   let job;
 
   try {
-    job = await getTable('GENERATION_JOBS').find(jobId);
-  } catch {
-    const error = new Error('Generation job not found');
-    error.status = 404;
-    throw error;
-  }
+    job = await getJob(jobId);
 
-  if (job.get('UserId') !== userId) {
-    const error = new Error('Generation job not found');
-    error.status = 404;
-    throw error;
-  }
-
-  return job;
-};
-
-const dispatchWorker = async (jobId) => {
-  const appUrl = process.env.APP_URL;
-  const secret = process.env.WORKER_SECRET;
-
-  if (!appUrl || !secret) {
-    throw new Error('Background worker configuration is missing');
-  }
-
-  const response = await fetch(
-    `${appUrl.replace(/\/+$/, '')}/.netlify/functions/video-worker-background`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Worker-Secret': secret
-      },
-      body: JSON.stringify({ jobId }),
-      signal: AbortSignal.timeout(15000)
-    }
-  );
-
-  if (!response.ok) {
-    throw new Error(
-      `Unable to start video worker: HTTP ${response.status}`
-    );
-  }
-};
-
-exports.createVideo = async ({
-  userId,
-  projectId,
-  prompt,
-  duration = 5,
-  aspectRatio = '1280:720'
-}) => {
-  const cleanPrompt = String(prompt || '').trim();
-  const videoDuration = Number(duration);
-
-  if (cleanPrompt.length < 10 || cleanPrompt.length > 2000) {
-    throw new Error('Prompt must contain between 10 and 2000 characters');
-  }
-
-  if (
-    !Number.isFinite(videoDuration) ||
-    videoDuration < MIN_DURATION ||
-    videoDuration > MAX_DURATION
-  ) {
-    throw new Error(
-      'The first video model supports clips between 3 and 8.5 seconds'
-    );
-  }
-
-  if (!ALLOWED_RATIOS.includes(aspectRatio)) {
-    throw new Error('Unsupported video aspect ratio');
-  }
-
-  const job = await getTable('GENERATION_JOBS').create({
-    UserId: userId,
-    ProjectId: projectId || '',
-    Provider: 'Hugging Face',
-    ProviderTaskId: '',
-    Prompt: cleanPrompt,
-    Model: 'LTX-Video-Distilled',
-    Duration: videoDuration,
-    AspectRatio: aspectRatio,
-    Status: 'Queued',
-    Progress: 0,
-    Error: '',
-    CreatedAt: new Date().toISOString()
-  });
-
-  try {
-    await dispatchWorker(job.id);
-  } catch (error) {
-    await getTable('GENERATION_JOBS').update(job.id, {
-      Status: 'Failed',
-      Error: String(error.message).slice(0, 1000)
-    });
-
-    throw error;
-  }
-
-  return {
-    id: job.id,
-    status: 'Queued',
-    duration: videoDuration,
-    message: 'Your video has entered the generation queue.'
-  };
-};
-
-exports.processVideoJob = async (jobId) => {
-  const table = getTable('GENERATION_JOBS');
-  const job = await table.find(jobId);
-
-  const currentStatus = job.get('Status');
-
-  if (
-    ['Completed', 'Failed', 'Canceled'].includes(currentStatus)
-  ) {
-    return;
-  }
-
-  try {
-    await table.update(jobId, {
-      Status: 'Processing',
-      Progress: 10
-    });
-
-    const submitted = await ltx.submitTextToVideo({
-      prompt: job.get('Prompt'),
-      duration: Number(job.get('Duration')),
-      aspectRatio: job.get('AspectRatio')
-    });
-
-    await table.update(jobId, {
-      ProviderTaskId: submitted.eventId,
-      Progress: 20
-    });
-
-    const result = await ltx.waitForVideo(submitted.eventId);
-
-    const latestJob = await table.find(jobId);
-
-    if (latestJob.get('Status') === 'Canceled') {
-      return;
+    if (!job) {
+      return {
+        success: false,
+        error: 'Video generation job was not found.'
+      };
     }
 
-    await table.update(jobId, {
-      Status: 'Completed',
-      VideoUrl: result.videoUrl,
-      Progress: 100,
-      CompletedAt: new Date().toISOString(),
-      Error: ''
+    if (job.jobType !== 'video') {
+      return {
+        success: false,
+        error: 'This job is not a video generation job.'
+      };
+    }
+
+    if (
+      ['Completed', 'Cancelled', 'Failed'].includes(job.status)
+    ) {
+      return {
+        success: false,
+        error: `Cannot process a job with status ${job.status}.`
+      };
+    }
+
+    const payload = normalizePayload(job);
+    const validationError = validateVideoPayload(payload);
+
+    if (validationError) {
+      await updateJob(jobId, {
+        status: 'Failed',
+        error: validationError
+      });
+
+      return {
+        success: false,
+        error: validationError
+      };
+    }
+
+    // The final assembled video may be up to 30 seconds.
+    // Each individual provider-generated scene is limited
+    // to 8.5 seconds.
+
+    if (payload.totalDuration !== undefined) {
+      const totalDuration = Number(payload.totalDuration);
+
+      if (
+        !Number.isFinite(totalDuration) ||
+        totalDuration <= 0 ||
+        totalDuration > MAX_VIDEO_DURATION
+      ) {
+        return {
+          success: false,
+          error: `Final video duration cannot exceed ${MAX_VIDEO_DURATION} seconds.`
+        };
+      }
+    }
+
+    // Respect an explicitly assigned provider when present.
+    // Otherwise ask the GPU manager for an enabled provider.
+
+    let selectedProvider = job.provider || null;
+
+    if (!selectedProvider) {
+      const selection = await selectGpuProvider();
+
+      if (!selection || !selection.provider) {
+        const message =
+          'No enabled video-generation provider is currently available.';
+
+        await updateJob(jobId, {
+          status: 'Failed',
+          error: message
+        });
+
+        return {
+          success: false,
+          error: message
+        };
+      }
+
+      selectedProvider = selection.provider;
+    }
+
+    const providerName = normalizeProviderName(selectedProvider);
+    const providerModule = getProviderModule(providerName);
+
+    if (!providerModule) {
+      const message =
+        `Unsupported or unavailable video provider: ${providerName || 'unknown'}.`;
+
+      await updateJob(jobId, {
+        status: 'Failed',
+        error: message
+      });
+
+      return {
+        success: false,
+        error: message
+      };
+    }
+
+    const submit = getSubmissionFunction(providerModule);
+
+    if (!submit) {
+      const message =
+        `The ${providerName} provider does not expose a recognized video submission function.`;
+
+      await updateJob(jobId, {
+        status: 'Failed',
+        error: message
+      });
+
+      return {
+        success: false,
+        error: message
+      };
+    }
+
+    // Submit the generation request to the external worker.
+    const submission = await submit(payload);
+    const normalized = normalizeSubmission(submission);
+
+    if (!normalized) {
+      const message =
+        'The video provider did not return a valid generation task ID.';
+
+      await updateJob(jobId, {
+        status: 'Failed',
+        error: message
+      });
+
+      return {
+        success: false,
+        error: message
+      };
+    }
+
+    // Save the provider task ID so renderStatusMonitor
+    // and the worker scheduler can track the generation.
+
+    await updateJob(jobId, {
+      status: 'Processing',
+      provider: providerName,
+      providerTaskId: normalized.taskId,
+      progress: normalized.progress,
+      output: normalized.output,
+      error: null
     });
 
-    await getTable('GENERATED_ASSETS').create({
-      ProjectId: job.get('ProjectId') || '',
-      JobId: jobId,
-      Type: 'Video',
-      FileUrl: result.videoUrl,
-      Provider: 'Hugging Face',
-      CreatedAt: new Date().toISOString()
-    });
+    return {
+      success: true,
+      jobId,
+      provider: providerName,
+      providerTaskId: normalized.taskId,
+      status: normalized.status,
+      progress: normalized.progress
+    };
 
   } catch (error) {
-    console.error('Video worker failed:', error.message);
-
-    await table.update(jobId, {
-      Status: 'Failed',
-      Error: String(error.message).slice(0, 1000)
+    console.error('Video generation service error:', {
+      jobId,
+      message: error.message
     });
+
+    return {
+      success: false,
+      error: error.message || 'Video generation could not be started.'
+    };
   }
-};
+}
 
-exports.checkVideo = async ({ jobId, userId }) => {
-  const job = await findJob(jobId, userId);
-  return publicJob(job);
-};
+// ============================================
+// EXPORTS
+// ============================================
 
-exports.cancelVideo = async ({ jobId, userId }) => {
-  const job = await findJob(jobId, userId);
-  const status = job.get('Status');
-
-  if (['Completed', 'Failed', 'Canceled'].includes(status)) {
-    throw new Error(`Cannot cancel a ${status.toLowerCase()} job`);
-  }
-
-  if (status === 'Processing') {
-    const error = new Error(
-      'This video is already processing and cannot yet be interrupted'
-    );
-    error.status = 409;
-    throw error;
-  }
-
-  await getTable('GENERATION_JOBS').update(jobId, {
-    Status: 'Canceled',
-    Error: 'Cancelled by user'
-  });
-
-  return {
-    id: jobId,
-    status: 'Canceled'
-  };
+module.exports = {
+  processVideoJob,
+  normalizePayload,
+  validateVideoPayload
 };
