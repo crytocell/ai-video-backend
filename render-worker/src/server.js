@@ -416,9 +416,11 @@ app.post(
   '/renders',
   requireWorkerSecret,
   async (req, res) => {
-    try {
-      const payload = req.body;
+    const payload = req.body;
 
+    // Validate user input separately.
+    // Invalid payloads receive HTTP 400.
+    try {
       validatePayload(payload);
 
       if (
@@ -431,10 +433,10 @@ app.post(
         });
       }
 
-      // The original Flow job ID is required.
       if (
         typeof payload.jobId !== 'string' ||
-        !payload.jobId.trim()
+        !payload.jobId.trim() ||
+        payload.jobId.length > 200
       ) {
         return res.status(400).json({
           success: false,
@@ -443,7 +445,15 @@ app.post(
       }
 
       getSafeUserId(payload.userId);
+    } catch (error) {
+      return res.status(400).json({
+        success: false,
+        message: error.message || 'Invalid render request.'
+      });
+    }
 
+    // Storage and job creation errors are server errors.
+    try {
       const proposedTaskId = crypto.randomUUID();
 
       const result = await createOrGetJob(
@@ -454,14 +464,20 @@ app.post(
       const job = result.job;
       const taskId = job.taskId;
 
-      // Only the first submission starts execution.
-      // A repeated request returns the existing task.
+      if (!validateTaskId(taskId)) {
+        throw new Error(
+          'Stored render task has an invalid ID.'
+        );
+      }
+
+      // Start or resume unfinished tasks even when
+      // the idempotency index already existed.
+      //
+      // activeTasks and the distributed lock prevent
+      // duplicate execution.
       if (
-        result.created &&
-        (
-          job.status === 'Queued' ||
-          job.status === 'Processing'
-        )
+        job.status === 'Queued' ||
+        job.status === 'Processing'
       ) {
         executeRender(
           taskId,
@@ -493,9 +509,9 @@ app.post(
         error.message
       );
 
-      return res.status(400).json({
+      return res.status(500).json({
         success: false,
-        message: error.message || 'Invalid render request.'
+        message: 'The render request could not be processed.'
       });
     }
   }
