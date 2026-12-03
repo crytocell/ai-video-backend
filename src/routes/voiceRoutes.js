@@ -2,23 +2,34 @@
 'use strict';
 
 const express = require('express');
-const { protect } = require('../middleware/auth');
+
+const router = express.Router();
 
 const {
   createVoiceProfile,
-  getCharacterVoices,
+  getCharacterVoiceProfiles,
   generateVoice,
   generateDialogue
 } = require('../controllers/voiceController');
 
-const router = express.Router();
+const { protect } = require('../middleware/auth');
 
+// All voice endpoints require authentication.
 router.use(protect);
 
+// Create a voice profile for a character.
 router.post('/profiles', createVoiceProfile);
-router.get('/characters/:characterId/profiles', getCharacterVoices);
 
+// Get available voice profiles for a character.
+router.get(
+  '/characters/:characterId/profiles',
+  getCharacterVoiceProfiles
+);
+
+// Generate speech from text.
 router.post('/generate', generateVoice);
+
+// Generate dialogue with multiple speakers.
 router.post('/dialogue', generateDialogue);
 
 module.exports = router;
