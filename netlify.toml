@@ -17,6 +17,9 @@
 [functions."video-worker-background"]
   timeout = 900
 
+[functions."worker-schedule"]
+  schedule = "* * * * *"
+
 [[redirects]]
   from = "/api/*"
   to = "/.netlify/functions/api/api/:splat"
