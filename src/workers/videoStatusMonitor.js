@@ -2,8 +2,11 @@
 'use strict';
 
 const net = require('net');
+const crypto = require('crypto');
 
 const env = require('../config/env');
+const { getTable } = require('../config/database');
+
 const jobQueue = require('../services/jobQueue');
 const mediaService = require('../services/mediaService');
 const assetService = require('../services/assetService');
@@ -18,9 +21,19 @@ const {
 const MAX_VIDEO_SIZE =
   Number(env.MAX_VIDEO_SIZE) || 100 * 1024 * 1024;
 
+const MAX_PROJECT_SCENES = 10;
+const MAX_PROJECT_DURATION = 30;
+const MAX_SCENE_DURATION = 8.5;
+
 const ALLOWED_VIDEO_TYPES = [
   'video/mp4',
   'video/webm'
+];
+
+const ALLOWED_ASPECT_RATIOS = [
+  '16:9',
+  '9:16',
+  '1:1'
 ];
 
 // ============================================
@@ -494,6 +507,282 @@ async function getVideoData(result, adapter) {
 }
 
 // ============================================
+// ESCAPE AIRTABLE FORMULA STRINGS
+// ============================================
+
+function escapeFormulaString(value) {
+  return String(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'");
+}
+
+// ============================================
+// LINK SCENE AND QUEUE FINAL RENDER
+// ============================================
+
+async function completeSceneAndQueueRender(job, asset) {
+  if (!job.projectId || !job.sceneId) {
+    return {
+      renderQueued: false,
+      reason: 'PROJECT_OR_SCENE_ID_MISSING'
+    };
+  }
+
+  if (
+    !asset ||
+    !asset.id ||
+    asset.type !== 'video' ||
+    String(asset.userId) !== String(job.userId) ||
+    String(asset.projectId) !== String(job.projectId) ||
+    String(asset.sceneId) !== String(job.sceneId) ||
+    !asset.storageKey
+  ) {
+    throw new Error(
+      'Generated video asset does not match its scene.'
+    );
+  }
+
+  const projectTable = getTable('PROJECTS');
+  const sceneTable = getTable('SCENES');
+
+  const project = await projectTable.find(job.projectId);
+
+  if (!project || !project.fields) {
+    throw new Error('Project could not be found.');
+  }
+
+  if (
+    String(project.fields.UserId) !== String(job.userId) ||
+    String(project.fields.Status || 'Active').toLowerCase() !== 'active'
+  ) {
+    throw new Error(
+      'Project ownership or status validation failed.'
+    );
+  }
+
+  const scene = await sceneTable.find(job.sceneId);
+
+  if (
+    !scene ||
+    String(scene.fields.UserId) !== String(job.userId) ||
+    String(scene.fields.ProjectId) !== String(job.projectId)
+  ) {
+    throw new Error(
+      'Scene ownership validation failed.'
+    );
+  }
+
+  // Link the generated asset to its scene.
+  await sceneTable.update([
+    {
+      id: scene.id,
+      fields: {
+        VideoAssetId: asset.id,
+        Status: 'Completed'
+      }
+    }
+  ]);
+
+  // Retrieve all project scenes in scene-number order.
+  const formula =
+    `AND(` +
+    `{UserId}='${escapeFormulaString(job.userId)}',` +
+    `{ProjectId}='${escapeFormulaString(job.projectId)}'` +
+    `)`;
+
+  const sceneRecords = await sceneTable.select({
+    filterByFormula: formula,
+    sort: [
+      {
+        field: 'SceneNumber',
+        direction: 'asc'
+      }
+    ],
+    pageSize: 100
+  }).all();
+
+  if (!sceneRecords.length) {
+    throw new Error(
+      'No scenes were found for this project.'
+    );
+  }
+
+  if (sceneRecords.length > MAX_PROJECT_SCENES) {
+    throw new Error(
+      'Project exceeds the maximum scene count.'
+    );
+  }
+
+  // Wait until every scene has a completed video.
+  const completedScenes = sceneRecords.filter(record => {
+    const fields = record.fields || {};
+
+    return (
+      String(fields.Status || '').toLowerCase() === 'completed' &&
+      Boolean(fields.VideoAssetId)
+    );
+  });
+
+  if (completedScenes.length !== sceneRecords.length) {
+    return {
+      renderQueued: false,
+      waiting: true,
+      completedScenes: completedScenes.length,
+      totalScenes: sceneRecords.length
+    };
+  }
+
+  const orderedScenes = [...sceneRecords].sort(
+    (a, b) =>
+      Number(a.fields.SceneNumber || 0) -
+      Number(b.fields.SceneNumber || 0)
+  );
+
+  const renderScenes = [];
+  let totalDuration = 0;
+
+  for (const record of orderedScenes) {
+    const fields = record.fields || {};
+    const sceneDuration = Number(fields.Duration);
+
+    if (
+      !Number.isFinite(sceneDuration) ||
+      sceneDuration <= 0 ||
+      sceneDuration > MAX_SCENE_DURATION
+    ) {
+      throw new Error(
+        `Scene ${fields.SceneNumber} has an invalid duration.`
+      );
+    }
+
+    const videoAsset = await assetService.getAssetById(
+      fields.VideoAssetId
+    );
+
+    if (
+      !videoAsset ||
+      videoAsset.type !== 'video' ||
+      String(videoAsset.userId) !== String(job.userId) ||
+      String(videoAsset.projectId) !== String(job.projectId) ||
+      String(videoAsset.sceneId) !== String(record.id) ||
+      !videoAsset.storageKey ||
+      !videoAsset.storageKey.startsWith(`${job.userId}/`)
+    ) {
+      throw new Error(
+        `Scene ${fields.SceneNumber} has an invalid video asset.`
+      );
+    }
+
+    totalDuration += sceneDuration;
+
+    renderScenes.push({
+      sceneNumber: Number(fields.SceneNumber) || 1,
+      duration: sceneDuration,
+      videoStorageKey: videoAsset.storageKey,
+      audioTracks: []
+    });
+  }
+
+  if (totalDuration > MAX_PROJECT_DURATION) {
+    throw new Error(
+      'Project duration exceeds the 30-second render limit.'
+    );
+  }
+
+  const aspectRatio =
+    project.fields.AspectRatio || '16:9';
+
+  if (!ALLOWED_ASPECT_RATIOS.includes(aspectRatio)) {
+    throw new Error(
+      'Project has an unsupported aspect ratio.'
+    );
+  }
+
+  // Create a stable idempotency key for this exact set of scene assets.
+  const sceneIdentity = orderedScenes.map(record => {
+    return [
+      record.id,
+      record.fields.VideoAssetId
+    ].join(':');
+  }).join('|');
+
+  const identityHash = crypto
+    .createHash('sha256')
+    .update(sceneIdentity)
+    .digest('hex');
+
+  const idempotencyKey =
+    `project-render:${job.projectId}:${identityHash}`;
+
+  // Lock the project while creating its render job.
+  const lockResult = await withLock(
+    `project-render-${job.projectId}`,
+    async ({ isLockLost }) => {
+      if (isLockLost()) {
+        throw new Error(
+          'Project render lock was lost.'
+        );
+      }
+
+      const creation = await jobQueue.createJob({
+        userId: job.userId,
+        projectId: job.projectId,
+        jobType: 'render',
+        provider: 'render-worker',
+        duration: totalDuration,
+        aspectRatio,
+        idempotencyKey,
+        payload: {
+          format: 'mp4',
+          aspectRatio,
+          totalDuration,
+          scenes: renderScenes
+        }
+      });
+
+      if (isLockLost()) {
+        throw new Error(
+          'Project render lock was lost.'
+        );
+      }
+
+      const renderJob = creation?.job;
+
+      if (!renderJob || !renderJob.id) {
+        throw new Error(
+          'Render job could not be created.'
+        );
+      }
+
+      return {
+        renderQueued: true,
+        existing: Boolean(creation.existing),
+        renderJobId: renderJob.id,
+        status: renderJob.status,
+        sceneCount: renderScenes.length,
+        totalDuration
+      };
+    }
+  );
+
+  if (!lockResult || lockResult.acquired === false) {
+    return {
+      renderQueued: false,
+      waiting: true,
+      reason: 'PROJECT_RENDER_LOCK_UNAVAILABLE'
+    };
+  }
+
+  if (lockResult.lockLost) {
+    throw new Error(
+      'Project render lock was lost.'
+    );
+  }
+
+  return lockResult.result;
+}
+
+// ============================================
 // SAVE COMPLETED VIDEO
 // ============================================
 
@@ -619,11 +908,18 @@ async function saveCompletedVideo(job, result = {}) {
     error: null
   });
 
+  // Link this completed scene and check whether final rendering can begin.
+  const renderResult = await completeSceneAndQueueRender(
+    job,
+    asset
+  );
+
   return {
     success: true,
     status: 'Completed',
     jobId: job.id,
-    asset
+    asset,
+    render: renderResult
   };
 }
 
@@ -763,6 +1059,7 @@ module.exports = {
   downloadProviderVideo,
   getSavedVideo,
   saveCompletedVideo,
+  completeSceneAndQueueRender,
   monitorVideo,
   monitorVideoLocked
 };
