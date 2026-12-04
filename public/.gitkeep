@@ -1,0 +1,5 @@
+mkdir public
+touch public/.gitkeep
+git add public/.gitkeep
+git commit -m "Add empty public directory for Netlify deploy"
+git push
