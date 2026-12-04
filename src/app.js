@@ -225,6 +225,57 @@ app.use('/api/media', mediaRetrievalRoutes);
 // ==========================================
 
 app.use('/api/admin', adminRoutes);
+// ==========================================
+// RENDER WORKER HEALTH CHECK
+// ==========================================
+
+app.get('/api/health/render-worker', async (req, res) => {
+  try {
+    const workerUrl = String(
+      env.RENDER_WORKER_URL ||
+      process.env.RENDER_WORKER_URL ||
+      ''
+    ).trim().replace(/\/+$/, '');
+
+    if (!workerUrl) {
+      return res.status(503).json({
+        success: false,
+        worker: 'not_configured'
+      });
+    }
+
+    const response = await fetch(
+      `${workerUrl}/health`,
+      {
+        method: 'GET',
+        signal: AbortSignal.timeout(15000)
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok || data.success !== true) {
+      return res.status(502).json({
+        success: false,
+        worker: 'unhealthy'
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      worker: 'connected',
+      service: data.service,
+      status: data.status
+    });
+
+  } catch (error) {
+    return res.status(502).json({
+      success: false,
+      worker: 'unreachable',
+      message: 'Render worker connection failed.'
+    });
+  }
+});
 
 // ==========================================
 // 404 HANDLER
