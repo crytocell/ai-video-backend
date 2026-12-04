@@ -54,11 +54,7 @@ const env = Object.freeze({
   // HUGGING FACE VIDEO
   HF_GPU_ENABLED: getBoolean('HF_GPU_ENABLED', false),
   HF_TOKEN: getString('HF_TOKEN'),
-
-  HF_VIDEO_SPACE_URL: getString(
-    'HF_VIDEO_SPACE_URL',
-    'https://lightricks-ltx-video-distilled.hf.space'
-  ),
+  HF_VIDEO_SPACE_URL: getString('HF_VIDEO_SPACE_URL'),
 
   // VIDEO WORKERS
   LIGHTNING_WORKER_URL: getString('LIGHTNING_WORKER_URL'),
