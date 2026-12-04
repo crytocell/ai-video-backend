@@ -1,7 +1,7 @@
 
 [build]
   command = "npm install"
-  publish = "."
+  publish = "public"
   functions = "netlify/functions"
 
 [build.environment]
