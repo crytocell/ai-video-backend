@@ -57,19 +57,13 @@ function normalizeStatus(value) {
   }
 
   if (
-    [
-      'cancelled',
-      'canceled'
-    ].includes(status)
+    ['cancelled', 'canceled'].includes(status)
   ) {
     return 'Cancelled';
   }
 
   if (
-    [
-      'failed',
-      'error'
-    ].includes(status)
+    ['failed', 'error'].includes(status)
   ) {
     return 'Failed';
   }
@@ -507,7 +501,7 @@ async function getVideoData(result, adapter) {
 }
 
 // ============================================
-// ESCAPE AIRTABLE FORMULA STRINGS
+// AIRTABLE FORMULA ESCAPING
 // ============================================
 
 function escapeFormulaString(value) {
@@ -572,7 +566,7 @@ async function completeSceneAndQueueRender(job, asset) {
     );
   }
 
-  // Link the generated asset to its scene.
+  // Link the generated video to its scene.
   await sceneTable.update([
     {
       id: scene.id,
@@ -613,7 +607,6 @@ async function completeSceneAndQueueRender(job, asset) {
     );
   }
 
-  // Wait until every scene has a completed video.
   const completedScenes = sceneRecords.filter(record => {
     const fields = record.fields || {};
 
@@ -623,6 +616,7 @@ async function completeSceneAndQueueRender(job, asset) {
     );
   });
 
+  // Wait until all scenes have completed.
   if (completedScenes.length !== sceneRecords.length) {
     return {
       renderQueued: false,
@@ -698,7 +692,7 @@ async function completeSceneAndQueueRender(job, asset) {
     );
   }
 
-  // Create a stable idempotency key for this exact set of scene assets.
+  // Stable identity for this exact collection of scene videos.
   const sceneIdentity = orderedScenes.map(record => {
     return [
       record.id,
@@ -714,8 +708,8 @@ async function completeSceneAndQueueRender(job, asset) {
   const idempotencyKey =
     `project-render:${job.projectId}:${identityHash}`;
 
-  // Lock the project while creating its render job.
-  const lockResult = await withLock(
+  // Serialize render-job creation for this project.
+  const renderJob = await withLock(
     `project-render-${job.projectId}`,
     async ({ isLockLost }) => {
       if (isLockLost()) {
@@ -724,7 +718,8 @@ async function completeSceneAndQueueRender(job, asset) {
         );
       }
 
-      const creation = await jobQueue.createJob({
+      const createdJob = await jobQueue.createJob({
+        name: `Final render ${job.projectId}`,
         userId: job.userId,
         projectId: job.projectId,
         jobType: 'render',
@@ -732,7 +727,7 @@ async function completeSceneAndQueueRender(job, asset) {
         duration: totalDuration,
         aspectRatio,
         idempotencyKey,
-        payload: {
+        inputPayload: {
           format: 'mp4',
           aspectRatio,
           totalDuration,
@@ -740,32 +735,27 @@ async function completeSceneAndQueueRender(job, asset) {
         }
       });
 
+      if (!createdJob || !createdJob.id) {
+        throw new Error(
+          'Render job could not be created.'
+        );
+      }
+
       if (isLockLost()) {
         throw new Error(
           'Project render lock was lost.'
         );
       }
 
-      const renderJob = creation?.job;
-
-      if (!renderJob || !renderJob.id) {
-        throw new Error(
-          'Render job could not be created.'
-        );
-      }
-
-      return {
-        renderQueued: true,
-        existing: Boolean(creation.existing),
-        renderJobId: renderJob.id,
-        status: renderJob.status,
-        sceneCount: renderScenes.length,
-        totalDuration
-      };
+      return createdJob;
     }
   );
 
-  if (!lockResult || lockResult.acquired === false) {
+  // withLock returns this object when another worker owns the lock.
+  if (
+    !renderJob ||
+    renderJob.acquired === false
+  ) {
     return {
       renderQueued: false,
       waiting: true,
@@ -773,13 +763,13 @@ async function completeSceneAndQueueRender(job, asset) {
     };
   }
 
-  if (lockResult.lockLost) {
-    throw new Error(
-      'Project render lock was lost.'
-    );
-  }
-
-  return lockResult.result;
+  return {
+    renderQueued: true,
+    renderJobId: renderJob.id,
+    status: renderJob.status,
+    sceneCount: renderScenes.length,
+    totalDuration
+  };
 }
 
 // ============================================
@@ -796,7 +786,7 @@ async function saveCompletedVideo(job, result = {}) {
   const assetName = `Generated video ${job.id}`;
 
   // Recover an earlier upload if the worker failed after storage.
-  let saved = await getSavedVideo(job);
+  const saved = await getSavedVideo(job);
 
   let storageKey = job.storageKey || null;
 
@@ -861,7 +851,7 @@ async function saveCompletedVideo(job, result = {}) {
     );
   }
 
-  // Avoid duplicate assets when a completion attempt is retried.
+  // Avoid duplicate assets when completion is retried.
   let asset = await assetService.findGeneratedAsset({
     jobId: job.id,
     type: 'video',
@@ -891,6 +881,14 @@ async function saveCompletedVideo(job, result = {}) {
     );
   }
 
+  // Link the scene and queue final rendering BEFORE marking
+  // the video job Completed. If handoff fails, the video job
+  // remains retryable by the existing monitor.
+  const renderResult = await completeSceneAndQueueRender(
+    job,
+    asset
+  );
+
   const completedAt = new Date().toISOString();
 
   await jobQueue.updateJob(job.id, {
@@ -901,18 +899,13 @@ async function saveCompletedVideo(job, result = {}) {
       assetId: asset.id,
       storageKey,
       contentType: contentType || 'video/mp4',
-      fileSize
+      fileSize,
+      render: renderResult
     },
     completedAt,
     workerHeartbeatAt: completedAt,
     error: null
   });
-
-  // Link this completed scene and check whether final rendering can begin.
-  const renderResult = await completeSceneAndQueueRender(
-    job,
-    asset
-  );
 
   return {
     success: true,
