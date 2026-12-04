@@ -25,7 +25,7 @@ function getBoolean(name, fallback = false) {
 
 const env = Object.freeze({
   // APPLICATION
-  NODE_ENV: getString('NODE_ENV', 'development'),
+  NODE_ENV: process.env.NODE_ENV,
   PORT: getNumber('PORT', 3000),
   APP_URL: getString('APP_URL'),
 
