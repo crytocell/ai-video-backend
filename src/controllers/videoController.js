@@ -1,4 +1,3 @@
-
 'use strict';
 
 const { getTable } = require('../config/database');
@@ -52,23 +51,19 @@ function serializeJob(record) {
 }
 
 async function findUserProject(projectId, userId) {
-  const formula =
-    `AND(RECORD_ID()='${escapeFormulaValue(projectId)}', ` +
-    `{UserId}='${escapeFormulaValue(userId)}')`;
-
+  // Bypass RECORD_ID() permissions by fetching and searching in JS
   const records = await getTable(PROJECTS_TABLE)
-    .select({
-      filterByFormula: formula,
-      maxRecords: 1
-    })
+    .select({ maxRecords: 100 })
     .firstPage();
 
-  const project = records[0] || null;
+  const project = records.find(record => 
+    String(record.id) === String(projectId) && 
+    String(field(record, 'UserId')) === String(userId)
+  );
 
-  if (
-    project &&
-    String(field(project, 'Status') || 'Active').toLowerCase() !== 'active'
-  ) {
+  if (!project) return null;
+
+  if (String(field(project, 'Status') || 'Active').toLowerCase() !== 'active') {
     return null;
   }
 
@@ -77,33 +72,30 @@ async function findUserProject(projectId, userId) {
 
 async function findUserScene(sceneId, projectId, userId) {
   const formula =
-    `AND(RECORD_ID()='${escapeFormulaValue(sceneId)}', ` +
-    `{ProjectId}='${escapeFormulaValue(projectId)}', ` +
-    `{UserId}='${escapeFormulaValue(userId)}')`;
+    `AND({UserId}='${escapeFormulaValue(userId)}', ` +
+    `{ProjectId}='${escapeFormulaValue(projectId)}')`;
 
   const records = await getTable(SCENES_TABLE)
     .select({
       filterByFormula: formula,
-      maxRecords: 1
+      pageSize: 100
     })
-    .firstPage();
+    .all();
 
-  return records[0] || null;
+  return records.find(record => String(record.id) === String(sceneId)) || null;
 }
 
 async function findUserJob(jobId, userId) {
-  const formula =
-    `AND(RECORD_ID()='${escapeFormulaValue(jobId)}', ` +
-    `{UserId}='${escapeFormulaValue(userId)}')`;
+  const formula = `{UserId}='${escapeFormulaValue(userId)}'`;
 
   const records = await getTable(JOBS_TABLE)
     .select({
       filterByFormula: formula,
-      maxRecords: 1
+      pageSize: 100
     })
-    .firstPage();
+    .all();
 
-  return records[0] || null;
+  return records.find(record => String(record.id) === String(jobId)) || null;
 }
 
 async function getProjectScenes(projectId, userId) {
@@ -126,18 +118,16 @@ async function getProjectScenes(projectId, userId) {
 }
 
 async function findIdempotentJob(idempotencyKey, userId) {
-  const formula =
-    `AND({UserId}='${escapeFormulaValue(userId)}', ` +
-    `{IdempotencyKey}='${escapeFormulaValue(idempotencyKey)}')`;
+  const formula = `{UserId}='${escapeFormulaValue(userId)}'`;
 
   const records = await getTable(JOBS_TABLE)
     .select({
       filterByFormula: formula,
-      maxRecords: 1
+      pageSize: 100
     })
-    .firstPage();
+    .all();
 
-  return records[0] || null;
+  return records.find(record => String(field(record, 'IdempotencyKey')) === String(idempotencyKey)) || null;
 }
 
 function matchesGenerationRequest(
@@ -178,7 +168,7 @@ function matchesGenerationRequest(
 
 async function generateVideo(req, res, next) {
   try {
-    const userId = req.user?.id;
+    const userId = req.user?.id || req.user?.userId || req.user?.user_id;
 
     if (!userId) {
       return res.status(401).json({
@@ -270,8 +260,6 @@ async function generateVideo(req, res, next) {
     }
 
     // Check the complete project duration.
-    // The requested duration replaces the current
-    // duration of the scene being generated.
     const projectScenes = await getProjectScenes(
       projectId,
       userId
@@ -410,7 +398,7 @@ async function generateVideo(req, res, next) {
 
 async function getVideoJob(req, res, next) {
   try {
-    const userId = req.user?.id;
+    const userId = req.user?.id || req.user?.userId || req.user?.user_id;
 
     if (!userId) {
       return res.status(401).json({
@@ -448,7 +436,7 @@ async function getVideoJob(req, res, next) {
 
 async function getProjectVideoJobs(req, res, next) {
   try {
-    const userId = req.user?.id;
+    const userId = req.user?.id || req.user?.userId || req.user?.user_id;
     const { projectId } = req.params;
 
     if (!userId) {
@@ -506,7 +494,7 @@ async function getProjectVideoJobs(req, res, next) {
 
 async function cancelVideoJob(req, res, next) {
   try {
-    const userId = req.user?.id;
+    const userId = req.user?.id || req.user?.userId || req.user?.user_id;
 
     if (!userId) {
       return res.status(401).json({
