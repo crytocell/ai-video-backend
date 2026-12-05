@@ -95,9 +95,8 @@ async function generateVideo(req, res, next) {
 
     const createdAt = new Date().toISOString();
 
-    // Fixed: Added Prompt, Duration, AspectRatio, Name to the payload
+    // REMOVED: Name: `Video generation - ${scene.id}`, (This column doesn't exist in your Airtable)
     const jobFields = {
-      Name: `Video generation - ${scene.id}`,
       UserId: String(userId),
       ProjectId: String(projectId),
       SceneId: String(scene.id),
