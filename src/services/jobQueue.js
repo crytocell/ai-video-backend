@@ -39,7 +39,7 @@ function formatJob(record) {
     provider: fields.Provider || null,
     providerTaskId: fields.ProviderTaskId || null,
     model: fields.Model || null,
-    prompt: fields.Prompt || '', // Kept for backward compat if a Prompt field exists
+    prompt: fields.Prompt || '', 
     duration: Number(fields.Duration || 0),
     aspectRatio: fields.AspectRatio || '16:9',
     status: fields.Status || 'Queued',
@@ -93,9 +93,6 @@ function buildCreateFields(input) {
   if (input.sceneId) fields.SceneId = String(input.sceneId);
   if (input.provider) fields.Provider = String(input.provider);
   if (input.model) fields.Model = String(input.model);
-  if (input.prompt !== undefined) fields.Prompt = String(input.prompt);
-  if (input.duration !== undefined) fields.Duration = Number(input.duration);
-  if (input.aspectRatio) fields.AspectRatio = String(input.aspectRatio);
   if (input.idempotencyKey) fields.IdempotencyKey = String(input.idempotencyKey);
 
   return fields;
@@ -140,9 +137,7 @@ function buildUpdateFields(updates) {
     provider: 'Provider',
     providerTaskId: 'ProviderTaskId',
     model: 'Model',
-    // REMOVED: prompt: 'Prompt', 
-    duration: 'Duration',
-    aspectRatio: 'AspectRatio',
+    // REMOVED: duration, aspectRatio, prompt (stored in InputPayload)
     status: 'Status',
     progress: 'Progress',
     workerAttempts: 'Attempt',       
