@@ -9,6 +9,8 @@ const PROJECTS_TABLE = 'PROJECTS';
 const MAX_NAME_LENGTH = 80;
 const MAX_APPEARANCE_LENGTH = 2000;
 
+const ALLOWED_GENDERS = ['', 'Male', 'Female', 'Other'];
+
 // ============================================
 // HELPERS
 // ============================================
@@ -24,6 +26,11 @@ function sendError(res, status, message) {
   });
 }
 
+function isNotFound(error) {
+  return error?.statusCode === 404 ||
+    error?.status === 404;
+}
+
 function formatCharacter(record) {
   const fields = record.fields || {};
 
@@ -31,7 +38,7 @@ function formatCharacter(record) {
     id: record.id,
     userId: fields.UserId,
     projectId: fields.ProjectId,
-    name: fields.Name || '',
+    name: fields.CharacterName || '',
     appearance: fields.Appearance || '',
     gender: fields.Gender || '',
     referenceImageKey: fields.ReferenceImageKey || null,
@@ -46,12 +53,26 @@ function escapeFormulaString(value) {
     .replace(/'/g, "\\'");
 }
 
+// ============================================
+// OWNERSHIP CHECKS
+// ============================================
+
 async function findOwnedProject(projectId, userId) {
   if (!projectId || !userId) {
     return null;
   }
 
-  const project = await getTable(PROJECTS_TABLE).find(projectId);
+  let project;
+
+  try {
+    project = await getTable(PROJECTS_TABLE).find(projectId);
+  } catch (error) {
+    if (isNotFound(error)) {
+      return null;
+    }
+
+    throw error;
+  }
 
   if (
     String(project.fields.UserId) !== String(userId) ||
@@ -68,9 +89,21 @@ async function findOwnedCharacter(characterId, userId) {
     return null;
   }
 
-  const character = await getTable(CHARACTERS_TABLE).find(characterId);
+  let character;
 
-  if (String(character.fields.UserId) !== String(userId)) {
+  try {
+    character = await getTable(CHARACTERS_TABLE).find(characterId);
+  } catch (error) {
+    if (isNotFound(error)) {
+      return null;
+    }
+
+    throw error;
+  }
+
+  if (
+    String(character.fields.UserId) !== String(userId)
+  ) {
     return null;
   }
 
@@ -79,7 +112,6 @@ async function findOwnedCharacter(characterId, userId) {
 
 // ============================================
 // CREATE CHARACTER
-// POST /api/characters
 // ============================================
 
 async function createCharacter(req, res) {
@@ -109,7 +141,7 @@ async function createCharacter(req, res) {
       return sendError(
         res,
         400,
-        'Character name must be between 2 and 80 characters.'
+        `Character name must be between 2 and ${MAX_NAME_LENGTH} characters.`
       );
     }
 
@@ -120,48 +152,47 @@ async function createCharacter(req, res) {
       return sendError(
         res,
         400,
-        'Character appearance must not exceed 2000 characters.'
+        `Appearance must be a string of no more than ${MAX_APPEARANCE_LENGTH} characters.`
       );
     }
 
-    const allowedGenders = [
-      '',
-      'Male',
-      'Female',
-      'Other'
-    ];
-
-    if (!allowedGenders.includes(gender)) {
-      return sendError(res, 400, 'Invalid character gender.');
+    if (
+      typeof gender !== 'string' ||
+      !ALLOWED_GENDERS.includes(gender)
+    ) {
+      return sendError(
+        res,
+        400,
+        'Gender must be Male, Female, Other, or empty.'
+      );
     }
 
     const project = await findOwnedProject(projectId, userId);
 
     if (!project) {
-      return sendError(res, 404, 'Project not found.');
+      return sendError(
+        res,
+        404,
+        'Project not found or unavailable.'
+      );
     }
 
-    const records = await getTable(CHARACTERS_TABLE).create([
-      {
-        fields: {
-          Name: name.trim(),
-          UserId: String(userId),
-          ProjectId: String(projectId),
-          Appearance: appearance.trim(),
-          Gender: gender,
-          CreatedAt: new Date().toISOString()
-        }
-      }
-    ]);
+    const record = await getTable(CHARACTERS_TABLE).create({
+      CharacterName: name.trim(),
+      UserId: String(userId),
+      ProjectId: String(projectId),
+      Appearance: appearance.trim(),
+      Gender: gender,
+      CreatedAt: new Date().toISOString()
+    });
 
     return res.status(201).json({
       success: true,
       message: 'Character created successfully.',
-      character: formatCharacter(records[0])
+      character: formatCharacter(record)
     });
-
   } catch (error) {
-    console.error('Create character error:', error);
+    console.error('[Character] Create failed:', error);
 
     return sendError(
       res,
@@ -172,32 +203,40 @@ async function createCharacter(req, res) {
 }
 
 // ============================================
-// GET PROJECT CHARACTERS
-// GET /api/characters/project/:projectId
+// GET CHARACTERS FOR A PROJECT
 // ============================================
 
 async function getProjectCharacters(req, res) {
   try {
     const userId = getUserId(req);
-    const { projectId } = req.params;
 
     if (!userId) {
       return sendError(res, 401, 'Authentication required.');
     }
 
+    const { projectId } = req.params;
+
+    if (!projectId) {
+      return sendError(res, 400, 'Project ID is required.');
+    }
+
     const project = await findOwnedProject(projectId, userId);
 
     if (!project) {
-      return sendError(res, 404, 'Project not found.');
+      return sendError(
+        res,
+        404,
+        'Project not found or unavailable.'
+      );
     }
 
-    const formula =
-      `AND({UserId}='${escapeFormulaString(userId)}',` +
-      `{ProjectId}='${escapeFormulaString(projectId)}')`;
+    const safeUserId = escapeFormulaString(userId);
+    const safeProjectId = escapeFormulaString(projectId);
 
     const records = await getTable(CHARACTERS_TABLE)
       .select({
-        filterByFormula: formula,
+        filterByFormula:
+          `AND({UserId}='${safeUserId}',{ProjectId}='${safeProjectId}')`,
         sort: [
           {
             field: 'CreatedAt',
@@ -213,21 +252,19 @@ async function getProjectCharacters(req, res) {
       count: records.length,
       characters: records.map(formatCharacter)
     });
-
   } catch (error) {
-    console.error('Get project characters error:', error);
+    console.error('[Character] List failed:', error);
 
     return sendError(
       res,
       500,
-      'Unable to retrieve characters right now.'
+      'Unable to retrieve project characters right now.'
     );
   }
 }
 
 // ============================================
 // GET ONE CHARACTER
-// GET /api/characters/:characterId
 // ============================================
 
 async function getCharacter(req, res) {
@@ -238,8 +275,10 @@ async function getCharacter(req, res) {
       return sendError(res, 401, 'Authentication required.');
     }
 
+    const { characterId } = req.params;
+
     const character = await findOwnedCharacter(
-      req.params.characterId,
+      characterId,
       userId
     );
 
@@ -251,13 +290,8 @@ async function getCharacter(req, res) {
       success: true,
       character: formatCharacter(character)
     });
-
   } catch (error) {
-    console.error('Get character error:', error);
-
-    if (error.statusCode === 404) {
-      return sendError(res, 404, 'Character not found.');
-    }
+    console.error('[Character] Get failed:', error);
 
     return sendError(
       res,
@@ -269,7 +303,6 @@ async function getCharacter(req, res) {
 
 // ============================================
 // UPDATE CHARACTER
-// PUT /api/characters/:characterId
 // ============================================
 
 async function updateCharacter(req, res) {
@@ -280,8 +313,10 @@ async function updateCharacter(req, res) {
       return sendError(res, 401, 'Authentication required.');
     }
 
+    const { characterId } = req.params;
+
     const character = await findOwnedCharacter(
-      req.params.characterId,
+      characterId,
       userId
     );
 
@@ -289,76 +324,75 @@ async function updateCharacter(req, res) {
       return sendError(res, 404, 'Character not found.');
     }
 
-    const {
-      name,
-      appearance,
-      gender
-    } = req.body || {};
-
+    const body = req.body || {};
     const updates = {};
 
-    if (name !== undefined) {
+    if (Object.prototype.hasOwnProperty.call(body, 'name')) {
       if (
-        typeof name !== 'string' ||
-        name.trim().length < 2 ||
-        name.trim().length > MAX_NAME_LENGTH
+        typeof body.name !== 'string' ||
+        body.name.trim().length < 2 ||
+        body.name.trim().length > MAX_NAME_LENGTH
       ) {
         return sendError(
           res,
           400,
-          'Character name must be between 2 and 80 characters.'
+          `Character name must be between 2 and ${MAX_NAME_LENGTH} characters.`
         );
       }
 
-      updates.Name = name.trim();
+      updates.CharacterName = body.name.trim();
     }
 
-    if (appearance !== undefined) {
+    if (
+      Object.prototype.hasOwnProperty.call(body, 'appearance')
+    ) {
       if (
-        typeof appearance !== 'string' ||
-        appearance.length > MAX_APPEARANCE_LENGTH
+        typeof body.appearance !== 'string' ||
+        body.appearance.length > MAX_APPEARANCE_LENGTH
       ) {
         return sendError(
           res,
           400,
-          'Appearance must not exceed 2000 characters.'
+          `Appearance must be a string of no more than ${MAX_APPEARANCE_LENGTH} characters.`
         );
       }
 
-      updates.Appearance = appearance.trim();
+      updates.Appearance = body.appearance.trim();
     }
 
-    if (gender !== undefined) {
-      if (!['', 'Male', 'Female', 'Other'].includes(gender)) {
-        return sendError(res, 400, 'Invalid character gender.');
+    if (Object.prototype.hasOwnProperty.call(body, 'gender')) {
+      if (
+        typeof body.gender !== 'string' ||
+        !ALLOWED_GENDERS.includes(body.gender)
+      ) {
+        return sendError(
+          res,
+          400,
+          'Gender must be Male, Female, Other, or empty.'
+        );
       }
 
-      updates.Gender = gender;
+      updates.Gender = body.gender;
     }
 
     if (Object.keys(updates).length === 0) {
       return sendError(
         res,
         400,
-        'Provide at least one field to update.'
+        'No valid character fields were provided for update.'
       );
     }
 
-    const records = await getTable(CHARACTERS_TABLE).update([
-      {
-        id: character.id,
-        fields: updates
-      }
-    ]);
+    const updatedRecord = await getTable(CHARACTERS_TABLE)
+      .update(characterId, updates);
 
     return res.status(200).json({
       success: true,
       message: 'Character updated successfully.',
-      character: formatCharacter(records[0])
+      character: formatCharacter(updatedRecord)
     });
-
   } catch (error) {
-    console.error('Update character error:', error);
+    console.error('[Character] Update failed:', error);
 
     return sendError(
       res,
@@ -370,7 +404,6 @@ async function updateCharacter(req, res) {
 
 // ============================================
 // DELETE CHARACTER
-// DELETE /api/characters/:characterId
 // ============================================
 
 async function deleteCharacter(req, res) {
@@ -381,8 +414,10 @@ async function deleteCharacter(req, res) {
       return sendError(res, 401, 'Authentication required.');
     }
 
+    const { characterId } = req.params;
+
     const character = await findOwnedCharacter(
-      req.params.characterId,
+      characterId,
       userId
     );
 
@@ -390,17 +425,14 @@ async function deleteCharacter(req, res) {
       return sendError(res, 404, 'Character not found.');
     }
 
-    await getTable(CHARACTERS_TABLE).destroy([
-      character.id
-    ]);
+    await getTable(CHARACTERS_TABLE).destroy(characterId);
 
     return res.status(200).json({
       success: true,
       message: 'Character deleted successfully.'
     });
-
   } catch (error) {
-    console.error('Delete character error:', error);
+    console.error('[Character] Delete failed:', error);
 
     return sendError(
       res,
