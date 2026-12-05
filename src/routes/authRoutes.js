@@ -28,13 +28,15 @@ const authActionLimiter = rateLimit({
   legacyHeaders: false,
 
   keyGenerator(req) {
-    const clientIp = (
-      req.get('x-nf-client-connection-ip') ||
-      req.get('x-forwarded-for')?.split(',')[0]?.trim() ||
-      req.socket?.remoteAddress ||
-      'unknown-client'
-    );
+  const clientIp = (
+    req.get('x-nf-client-connection-ip') ||
+    req.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    req.socket?.remoteAddress ||
+    'unknown-client'
+  );
 
+  return clientIp;
+},
     return clientIp;
   },
   message: {
