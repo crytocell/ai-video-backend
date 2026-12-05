@@ -37,7 +37,7 @@ function publicUser(record) {
     id: record.id,
     name: fields.Name || '',
     email: fields.Email || '',
-    role: fields.Role || 'user',
+    role: String(fields.Role || 'user').toLowerCase(),
     status: fields.Status || 'Active',
     createdAt: fields.CreatedAt || null
   };
@@ -99,7 +99,6 @@ async function register(req, res) {
     const email = normalizeEmail(req.body?.email);
     const password = String(req.body?.password || '');
 
-    // Validate name.
     if (name.length < 2 || name.length > 80) {
       return sendError(
         res,
@@ -108,7 +107,6 @@ async function register(req, res) {
       );
     }
 
-    // Validate email.
     if (
       email.length > 254 ||
       !isValidEmail(email)
@@ -120,7 +118,6 @@ async function register(req, res) {
       );
     }
 
-    // Validate password.
     if (password.length < 8 || password.length > 128) {
       return sendError(
         res,
@@ -129,7 +126,6 @@ async function register(req, res) {
       );
     }
 
-    // Check for an existing account.
     const existingUser = await findUserByEmail(email);
 
     if (existingUser) {
@@ -140,7 +136,6 @@ async function register(req, res) {
       );
     }
 
-    // Hash password before saving.
     const passwordHash = await bcrypt.hash(
       password,
       BCRYPT_ROUNDS
@@ -148,8 +143,6 @@ async function register(req, res) {
 
     const now = new Date().toISOString();
 
-    // Public registration always creates a normal user.
-    // Never accept Role or Status from the request body.
     const createdRecords = await getTable('Users').create([
       {
         fields: {
@@ -164,7 +157,6 @@ async function register(req, res) {
     ]);
 
     const userRecord = createdRecords[0];
-
     const token = createToken(userRecord);
 
     return res.status(201).json({
@@ -213,7 +205,6 @@ async function login(req, res) {
       );
     }
 
-    // Find account.
     const userRecord = await findUserByEmail(email);
 
     if (!userRecord) {
@@ -226,7 +217,6 @@ async function login(req, res) {
 
     const fields = userRecord.fields || {};
 
-    // Check account status.
     if (
       String(fields.Status || '').toLowerCase() !== 'active'
     ) {
@@ -237,7 +227,6 @@ async function login(req, res) {
       );
     }
 
-    // Compare password with stored hash.
     const passwordMatches = await bcrypt.compare(
       password,
       fields.PasswordHash || ''
@@ -251,7 +240,6 @@ async function login(req, res) {
       );
     }
 
-    // Update last login.
     const updatedRecords = await getTable('Users').update([
       {
         id: userRecord.id,
@@ -262,7 +250,6 @@ async function login(req, res) {
     ]);
 
     const updatedUser = updatedRecords[0] || userRecord;
-
     const token = createToken(updatedUser);
 
     return res.status(200).json({
