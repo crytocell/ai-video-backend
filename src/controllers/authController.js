@@ -37,7 +37,7 @@ function publicUser(record) {
     id: record.id,
     name: fields.Name || '',
     email: fields.Email || '',
-    role: fields.Role || 'User',
+    role: fields.Role || 'user',
     status: fields.Status || 'Active',
     createdAt: fields.CreatedAt || null
   };
@@ -156,7 +156,7 @@ async function register(req, res) {
           Name: name,
           Email: email,
           PasswordHash: passwordHash,
-          Role: 'User',
+          Role: 'user',
           Status: 'Active',
           CreatedAt: now
         }
