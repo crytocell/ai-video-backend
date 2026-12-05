@@ -65,8 +65,8 @@ async function findOwnedProject(projectId, userId) {
   if (!projectId || !userId) return null;
   
   try {
-    // Fetch the first 100 projects (we only have 4, so this gets them all)
-    const records = await getTable(PROJECTS_TABLE)
+    // Hardcode the table ID to bypass any mapping issues in database.js
+    const records = await getTable('tblAhkOFFtE9oNTAK')
       .select({ maxRecords: 100 })
       .firstPage();
 
@@ -74,7 +74,7 @@ async function findOwnedProject(projectId, userId) {
     const project = records.find(record => String(record.id) === String(projectId));
 
     if (!project) {
-      console.log(`[Project Lookup] Project ID ${projectId} does not exist.`);
+      console.log(`[Project Lookup] Project ID ${projectId} does not exist. Found IDs:`, records.map(r => r.id));
       return null;
     }
 
