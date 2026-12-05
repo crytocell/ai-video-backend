@@ -95,6 +95,11 @@ async function protect(req, res, next) {
         );
       }
 
+      console.error(
+        '[Auth] JWT verification failed:',
+        error.message
+      );
+
       return sendAuthError(
         res,
         401,
@@ -121,7 +126,7 @@ async function protect(req, res, next) {
     let userRecord;
 
     try {
-      userRecord = await getTable('USERS').find(
+      userRecord = await getTable('Users').find(
         decoded.sub
       );
 
@@ -165,7 +170,7 @@ async function protect(req, res, next) {
       id: userRecord.id,
       name: fields.Name || '',
       email: fields.Email || '',
-      role: fields.Role || 'User'
+      role: String(fields.Role || 'user').toLowerCase()
     };
 
     return next();
