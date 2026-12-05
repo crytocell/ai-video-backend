@@ -11,7 +11,7 @@ const env = require('./env');
 const TABLES = Object.freeze({
   USERS: 'Users',
   PROJECTS: 'PROJECTS',
-  CHARACTERS: 'Characters',
+  CHARACTERS: 'CHARACTERS',
   CHARACTER_VOICES: 'CharacterVoices',
   SCENES: 'Scenes',
   GENERATION_JOBS: 'GenerationJobs',
