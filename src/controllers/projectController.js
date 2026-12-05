@@ -28,7 +28,7 @@ function formatProject(record) {
   return {
     id: record.id,
     userId: fields.UserId,
-    name: fields.Name || '',
+    name: fields.ProjectName || '',
     description: fields.Description || '',
     status: fields.Status || 'Active',
     aspectRatio: fields.AspectRatio || '16:9',
@@ -128,7 +128,7 @@ async function createProject(req, res) {
     const records = await getTable(PROJECTS_TABLE).create([
       {
         fields: {
-          Name: name.trim(),
+          ProjectName: name.trim(),
           UserId: String(userId),
           Description: description.trim(),
           Status: 'Active',
@@ -169,10 +169,14 @@ async function getProjects(req, res) {
       return sendError(res, 401, 'Authentication required.');
     }
 
+    const safeUserId = String(userId)
+      .replace(/\\/g, '\\\\')
+      .replace(/'/g, "\\'");
+
     const records = await getTable(PROJECTS_TABLE)
       .select({
         filterByFormula:
-          `AND({UserId}='${String(userId).replace(/\\/g, '\\\\').replace(/'/g, "\\'")}', {Status}!='Archived')`,
+          `AND({UserId}='${safeUserId}', {Status}!='Archived')`,
         sort: [
           {
             field: 'UpdatedAt',
@@ -281,7 +285,7 @@ async function updateProject(req, res) {
         );
       }
 
-      updates.Name = name.trim();
+      updates.ProjectName = name.trim();
     }
 
     if (description !== undefined) {
