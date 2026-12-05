@@ -191,14 +191,23 @@ async function createCharacter(req, res) {
       message: 'Character created successfully.',
       character: formatCharacter(record)
     });
-  } catch (error) {
-    console.error('[Character] Create failed:', error);
 
-    return sendError(
-      res,
-      500,
-      'Unable to create character right now.'
-    );
+  } catch (error) {
+    console.error('[Character] Create failed:', {
+      message: error.message,
+      statusCode: error.statusCode,
+      error: error.error,
+      stack: error.stack
+    });
+
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to create character right now.',
+      debug: {
+        error: error.message || 'Unknown error',
+        statusCode: error.statusCode || null
+      }
+    });
   }
 }
 
@@ -252,6 +261,7 @@ async function getProjectCharacters(req, res) {
       count: records.length,
       characters: records.map(formatCharacter)
     });
+
   } catch (error) {
     console.error('[Character] List failed:', error);
 
@@ -290,6 +300,7 @@ async function getCharacter(req, res) {
       success: true,
       character: formatCharacter(character)
     });
+
   } catch (error) {
     console.error('[Character] Get failed:', error);
 
@@ -391,6 +402,7 @@ async function updateCharacter(req, res) {
       message: 'Character updated successfully.',
       character: formatCharacter(updatedRecord)
     });
+
   } catch (error) {
     console.error('[Character] Update failed:', error);
 
@@ -431,6 +443,7 @@ async function deleteCharacter(req, res) {
       success: true,
       message: 'Character deleted successfully.'
     });
+
   } catch (error) {
     console.error('[Character] Delete failed:', error);
 
