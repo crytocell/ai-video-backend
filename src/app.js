@@ -5,6 +5,7 @@ const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
+const { ipKeyGenerator } = require('express-rate-limit');
 
 const env = require('./config/env');
 const { checkDatabase } = require('./config/database');
@@ -99,6 +100,20 @@ const apiLimiter = rateLimit({
   limit: 200,
   standardHeaders: true,
   legacyHeaders: false,
+
+  keyGenerator(req) {
+    const clientIp =
+      req.get('x-nf-client-connection-ip') ||
+      req.ip ||
+      req.socket?.remoteAddress;
+
+    if (!clientIp) {
+      return 'unknown-client';
+    }
+
+    return ipKeyGenerator(clientIp);
+  },
+
   message: {
     success: false,
     message: 'Too many requests. Please try again later.'
