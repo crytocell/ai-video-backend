@@ -24,8 +24,19 @@ const rateLimit = require('express-rate-limit');
 const authActionLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 10,
-  standardHeaders: 'draft-8',
+  standardHeaders: true,
   legacyHeaders: false,
+
+  keyGenerator(req) {
+    const clientIp = (
+      req.get('x-nf-client-connection-ip') ||
+      req.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+      req.socket?.remoteAddress ||
+      'unknown-client'
+    );
+
+    return clientIp;
+  },
   message: {
     success: false,
     message: 'Too many attempts. Please try again later.'
