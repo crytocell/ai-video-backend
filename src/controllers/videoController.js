@@ -13,10 +13,6 @@ const MAX_SCENES = 10;
 
 const ALLOWED_ASPECT_RATIOS = ['16:9', '9:16', '1:1'];
 
-// ============================================
-// HELPERS
-// ============================================
-
 function getUserId(req) {
   return req.user?.id || req.user?.userId || req.user?.user_id || null;
 }
@@ -66,10 +62,6 @@ async function getProjectScenes(projectId, userId) {
   return getTable(SCENES_TABLE).select({ filterByFormula: formula, pageSize: 100 }).all();
 }
 
-// ============================================
-// GENERATE VIDEO
-// ============================================
-
 async function generateVideo(req, res, next) {
   try {
     const userId = getUserId(req);
@@ -103,19 +95,21 @@ async function generateVideo(req, res, next) {
 
     const createdAt = new Date().toISOString();
 
-    // Only sending essential fields to prevent 403 errors from missing columns
     const jobFields = {
       UserId: String(userId),
       ProjectId: String(projectId),
       SceneId: String(scene.id),
       JobType: 'video',
       Status: 'Queued',
+      Progress: 0,
+      Attempt: 0,
       CreatedAt: createdAt
     };
 
     const job = await getTable(JOBS_TABLE).create(jobFields);
 
-    await getTable(SCENES_TABLE).update(scene.id, { Status: 'Queued' });
+    // We are removing this update line to see if it's the cause of the 403
+    // await getTable(SCENES_TABLE).update(scene.id, { Status: 'Queued' });
 
     return res.status(202).json({
       success: true,
@@ -132,10 +126,6 @@ async function generateVideo(req, res, next) {
     });
   }
 }
-
-// ============================================
-// GET VIDEO JOB
-// ============================================
 
 async function getVideoJob(req, res, next) {
   try {
@@ -154,10 +144,6 @@ async function getVideoJob(req, res, next) {
   }
 }
 
-// ============================================
-// GET PROJECT VIDEO JOBS
-// ============================================
-
 async function getProjectVideoJobs(req, res, next) {
   try {
     const userId = getUserId(req);
@@ -175,10 +161,6 @@ async function getProjectVideoJobs(req, res, next) {
     next(error);
   }
 }
-
-// ============================================
-// CANCEL VIDEO JOB
-// ============================================
 
 async function cancelVideoJob(req, res, next) {
   try {
