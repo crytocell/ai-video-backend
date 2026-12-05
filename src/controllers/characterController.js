@@ -64,26 +64,27 @@ function getAirtableErrorDetails(error, stage) {
 async function findOwnedProject(projectId, userId) {
   if (!projectId || !userId) return null;
   
-  const safeUserId = escapeFormulaString(userId);
-  
   try {
-    // 1. Fetch projects that belong to this user using .select() to avoid 403 errors
+    // Fetch the first 100 projects (we only have 4, so this gets them all)
     const records = await getTable(PROJECTS_TABLE)
-      .select({
-        filterByFormula: `{UserId}='${safeUserId}'`,
-        maxRecords: 100
-      })
+      .select({ maxRecords: 100 })
       .firstPage();
 
-    // 2. Find the specific project in the returned records
+    // Search the array for the exact project ID
     const project = records.find(record => String(record.id) === String(projectId));
 
     if (!project) {
-      console.log(`[Project Lookup] Project ID ${projectId} not found for user ${userId}.`);
+      console.log(`[Project Lookup] Project ID ${projectId} does not exist.`);
       return null;
     }
 
-    // 3. Verify status
+    // Verify ownership
+    if (String(project.fields.UserId) !== String(userId)) {
+      console.log(`[Project Lookup] Owner mismatch. Expected: ${userId}, Found: ${project.fields.UserId}`);
+      return null;
+    }
+
+    // Verify status (allow Active or blank)
     const status = String(project.fields.Status || 'Active').toLowerCase();
     if (status !== 'active') {
       console.log(`[Project Lookup] Project status is not active: ${project.fields.Status}`);
