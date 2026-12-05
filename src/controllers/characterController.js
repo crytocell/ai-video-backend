@@ -82,9 +82,29 @@ function getAirtableErrorDetails(error, stage) {
 // ============================================
 
 async function findOwnedProject(projectId, userId) {
-  if (!projectId || !userId) {
+  if (!projectId || !userId) return null;
+
+  const records = await getTable(PROJECTS_TABLE)
+    .select({
+      maxRecords: 100
+    })
+    .firstPage();
+
+  const project = records.find(record =>
+    record.id === String(projectId)
+  );
+
+  if (!project) return null;
+
+  if (
+    String(project.fields.UserId) !== String(userId) ||
+    String(project.fields.Status || 'Active').toLowerCase() !== 'active'
+  ) {
     return null;
   }
+
+  return project;
+}
 
   let project;
 
