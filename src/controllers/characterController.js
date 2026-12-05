@@ -4,7 +4,6 @@ const CHARACTERS_TABLE = 'CHARACTERS';
 const PROJECTS_TABLE = 'PROJECTS';
 const MAX_NAME_LENGTH = 80;
 const MAX_APPEARANCE_LENGTH = 2000;
-const ALLOWED_GENDERS = ['', 'Male', 'Female', 'Other'];
 
 function getUserId(req) {
   return req.user?.id ||
@@ -29,10 +28,12 @@ function formatCharacter(record) {
     projectId: fields.ProjectId,
     name: fields.CharacterName || '',
     appearance: fields.Appearance || '',
-    gender: fields.Gender || '',
+    description: fields.Description || '',
+    personality: fields.Personality || '',
     referenceImageKey: fields.ReferenceImageKey || null,
     voiceId: fields.VoiceId || null,
-    createdAt: fields.CreatedAt || null
+    createdAt: fields.CreatedAt || null,
+    updatedAt: fields.UpdatedAt || null
   };
 }
 
@@ -67,19 +68,10 @@ function getAirtableErrorDetails(error, stage) {
 async function findOwnedProject(projectId, userId) {
   if (!projectId || !userId) return null;
 
-  const safeUserId = escapeFormulaString(userId);
-
   try {
-    // Exact same query as the working projectController
     const records = await getTable(PROJECTS_TABLE)
-      .select({
-        filterByFormula: `AND({UserId}='${safeUserId}', {Status}!='Archived')`,
-        pageSize: 100
-      })
-      .all();
-
-    console.log(`[Project Lookup] Looking for Project ID: ${projectId} for User ID: ${userId}`);
-    console.log(`[Project Lookup] Found projects in DB:`, records.map(r => ({ id: r.id, userId: r.fields.UserId })));
+      .select({ maxRecords: 100 })
+      .firstPage();
 
     const project = records.find(record =>
       String(record.id) === String(projectId) &&
@@ -87,7 +79,6 @@ async function findOwnedProject(projectId, userId) {
     );
 
     if (!project) {
-      console.log(`[Project Lookup] Project not found in the matching records.`);
       return null;
     }
 
@@ -129,7 +120,8 @@ async function createCharacter(req, res) {
       projectId,
       name,
       appearance = '',
-      gender = ''
+      description = '',
+      personality = ''
     } = req.body || {};
     if (!projectId) {
       return sendError(res, 400, 'Project ID is required.');
@@ -155,16 +147,6 @@ async function createCharacter(req, res) {
         `Appearance must be a string of no more than ${MAX_APPEARANCE_LENGTH} characters.`
       );
     }
-    if (
-      typeof gender !== 'string' ||
-      !ALLOWED_GENDERS.includes(gender)
-    ) {
-      return sendError(
-        res,
-        400,
-        'Gender must be Male, Female, Other, or empty.'
-      );
-    }
     stage = 'project_lookup';
     const project = await findOwnedProject(projectId, userId);
     if (!project) {
@@ -177,14 +159,30 @@ async function createCharacter(req, res) {
     stage = 'character_table_access';
     const charactersTable = getTable(CHARACTERS_TABLE);
     stage = 'character_creation';
-    const record = await charactersTable.create({
+    
+    const now = new Date().toISOString();
+    
+    // 1. Build the fields object
+    const fields = {
       CharacterName: name.trim(),
       UserId: String(userId),
       ProjectId: String(projectId),
       Appearance: appearance.trim(),
-      Gender: gender,
-      CreatedAt: new Date().toISOString()
-    });
+      CreatedAt: now,
+      UpdatedAt: now
+    };
+
+    // 2. Only add Description and Personality if they have a value.
+    // This prevents Airtable from trying to create empty dropdown options.
+    if (description && description.trim() !== '') {
+      fields.Description = description.trim();
+    }
+    if (personality && personality.trim() !== '') {
+      fields.Personality = personality.trim();
+    }
+
+    const record = await charactersTable.create(fields);
+    
     return res.status(201).json({
       success: true,
       message: 'Character created successfully.',
@@ -306,18 +304,11 @@ async function updateCharacter(req, res) {
       }
       updates.Appearance = body.appearance.trim();
     }
-    if (Object.prototype.hasOwnProperty.call(body, 'gender')) {
-      if (
-        typeof body.gender !== 'string' ||
-        !ALLOWED_GENDERS.includes(body.gender)
-      ) {
-        return sendError(
-          res,
-          400,
-          'Gender must be Male, Female, Other, or empty.'
-        );
-      }
-      updates.Gender = body.gender;
+    if (Object.prototype.hasOwnProperty.call(body, 'description')) {
+      updates.Description = String(body.description).trim();
+    }
+    if (Object.prototype.hasOwnProperty.call(body, 'personality')) {
+      updates.Personality = String(body.personality).trim();
     }
     if (Object.keys(updates).length === 0) {
       return sendError(
@@ -326,6 +317,7 @@ async function updateCharacter(req, res) {
         'No valid character fields were provided for update.'
       );
     }
+    updates.UpdatedAt = new Date().toISOString();
     const updatedRecord = await getTable(CHARACTERS_TABLE)
       .update(characterId, updates);
     return res.status(200).json({
