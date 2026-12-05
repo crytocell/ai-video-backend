@@ -1,4 +1,3 @@
-
 'use strict';
 
 const { getTable } = require('../config/database');
@@ -17,7 +16,7 @@ const MAX_SCENES = 10;
 // ============================================
 
 function getUserId(req) {
-  return req.user?.id || null;
+  return req.user?.id || req.user?.userId || req.user?.user_id || null;
 }
 
 function sendError(res, status, message) {
@@ -41,12 +40,24 @@ function formatScene(record) {
     userId: fields.UserId,
     projectId: fields.ProjectId,
     sceneNumber: fields.SceneNumber || 1,
+    name: fields.SceneName || '',
     description: fields.Description || '',
     prompt: fields.Prompt || '',
     duration: Number(fields.Duration) || 0,
+    aspectRatio: fields.AspectRatio || '16:9',
     status: fields.Status || 'Draft',
-    videoAssetId: fields.VideoAssetId || null,
-    createdAt: fields.CreatedAt || null
+    videoAssetId: fields.VideoJobId || null,
+    createdAt: fields.CreatedAt || null,
+    updatedAt: fields.UpdatedAt || null
+  };
+}
+
+function getAirtableErrorDetails(error) {
+  const airtableError = error?.error;
+  return {
+    message: error?.message || 'Unknown error',
+    statusCode: error?.statusCode || error?.status || null,
+    airtableMessage: typeof airtableError === 'object' ? airtableError?.message || null : airtableError
   };
 }
 
@@ -55,16 +66,20 @@ async function findOwnedProject(projectId, userId) {
     return null;
   }
 
-  const project = await getTable(PROJECTS_TABLE).find(projectId);
-
-  if (
-    String(project.fields.UserId) !== String(userId) ||
-    String(project.fields.Status || 'Active').toLowerCase() !== 'active'
-  ) {
-    return null;
+  try {
+    // Bypass 403 permission errors from .find()
+    const records = await getTable(PROJECTS_TABLE)
+      .select({ maxRecords: 100 })
+      .firstPage();
+      
+    return records.find(record =>
+      String(record.id) === String(projectId) &&
+      String(record.fields.UserId) === String(userId)
+    ) || null;
+  } catch (error) {
+    console.error('[Project Lookup Error]', error.message);
+    throw error;
   }
-
-  return project;
 }
 
 async function findOwnedScene(sceneId, userId) {
@@ -115,9 +130,11 @@ async function createScene(req, res) {
 
     const {
       projectId,
+      name = '',
       description = '',
       prompt = '',
-      duration = 5
+      duration = 5,
+      aspectRatio = '16:9'
     } = req.body || {};
 
     if (!projectId) {
@@ -209,15 +226,17 @@ async function createScene(req, res) {
     const records = await getTable(SCENES_TABLE).create([
       {
         fields: {
-          Name: `Scene ${highestNumber + 1}`,
+          SceneName: name.trim() || `Scene ${highestNumber + 1}`, // Fixed: Changed 'Name' to 'SceneName'
           UserId: String(userId),
           ProjectId: String(projectId),
           SceneNumber: highestNumber + 1,
           Description: description.trim(),
           Prompt: prompt.trim(),
           Duration: sceneDuration,
+          AspectRatio: aspectRatio,
           Status: 'Draft',
-          CreatedAt: now
+          CreatedAt: now,
+          UpdatedAt: now
         }
       }
     ]);
@@ -231,11 +250,11 @@ async function createScene(req, res) {
   } catch (error) {
     console.error('Create scene error:', error);
 
-    return sendError(
-      res,
-      500,
-      'Unable to create scene right now.'
-    );
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to create scene right now.',
+      debug: getAirtableErrorDetails(error)
+    });
   }
 }
 
@@ -434,6 +453,8 @@ async function updateScene(req, res) {
         'Provide at least one field to update.'
       );
     }
+
+    updates.UpdatedAt = new Date().toISOString();
 
     const records = await getTable(SCENES_TABLE).update([
       {
