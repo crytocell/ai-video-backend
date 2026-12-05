@@ -67,24 +67,33 @@ async function findOwnedProject(projectId, userId) {
   const safeProjectId = escapeFormulaString(projectId);
   const safeUserId = escapeFormulaString(userId);
   
-  // Use a targeted filter formula to find the specific project owned by the user
-  const records = await getTable(PROJECTS_TABLE)
-    .select({
-      filterByFormula: `AND(RECORD_ID()='${safeProjectId}', {UserId}='${safeUserId}')`,
-      maxRecords: 1
-    })
-    .firstPage();
+  try {
+    // Use ARRAYJOIN to handle UserId whether it is a plain text field or a linked record field
+    const records = await getTable(PROJECTS_TABLE)
+      .select({
+        filterByFormula: `AND(RECORD_ID()='${safeProjectId}', FIND('${safeUserId}', ARRAYJOIN({UserId})))`,
+        maxRecords: 1
+      })
+      .firstPage();
 
-  const project = records[0];
+    const project = records[0];
 
-  if (!project) return null;
-  
-  // Verify the project status is Active
-  if (String(project.fields.Status || 'Active').toLowerCase() !== 'active') {
-    return null;
+    if (!project) {
+      console.log(`[Project Lookup] No record found for projectId: ${projectId} and userId: ${userId}`);
+      return null;
+    }
+    
+    // Verify the project status is Active
+    if (String(project.fields.Status || 'Active').toLowerCase() !== 'active') {
+      console.log(`[Project Lookup] Project found but status is not Active: ${project.fields.Status}`);
+      return null;
+    }
+    
+    return project;
+  } catch (error) {
+    console.error('[Project Lookup Error]', error.message, error.error);
+    throw error;
   }
-  
-  return project;
 }
 
 async function findOwnedCharacter(characterId, userId) {
