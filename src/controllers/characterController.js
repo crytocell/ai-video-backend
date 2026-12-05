@@ -54,7 +54,7 @@ function escapeFormulaString(value) {
 }
 
 // ============================================
-// DIAGNOSTIC HELPER
+// DIAGNOSTICS
 // ============================================
 
 function getAirtableErrorDetails(error, stage) {
@@ -86,16 +86,20 @@ async function findOwnedProject(projectId, userId) {
     return null;
   }
 
-  let project;
+  const safeProjectId = escapeFormulaString(projectId);
 
-  try {
-    project = await getTable(PROJECTS_TABLE).find(projectId);
-  } catch (error) {
-    if (isNotFound(error)) {
-      return null;
-    }
+  const records = await getTable(PROJECTS_TABLE)
+    .select({
+      filterByFormula:
+        `RECORD_ID()='${safeProjectId}'`,
+      maxRecords: 1
+    })
+    .firstPage();
 
-    throw error;
+  const project = records[0];
+
+  if (!project) {
+    return null;
   }
 
   if (
@@ -125,9 +129,7 @@ async function findOwnedCharacter(characterId, userId) {
     throw error;
   }
 
-  if (
-    String(character.fields.UserId) !== String(userId)
-  ) {
+  if (String(character.fields.UserId) !== String(userId)) {
     return null;
   }
 
@@ -135,7 +137,7 @@ async function findOwnedCharacter(characterId, userId) {
 }
 
 // ============================================
-// CREATE CHARACTER WITH DIAGNOSTICS
+// CREATE CHARACTER
 // ============================================
 
 async function createCharacter(req, res) {
@@ -197,8 +199,6 @@ async function createCharacter(req, res) {
       );
     }
 
-    // STEP 1: CHECK PROJECT ACCESS
-
     stage = 'project_lookup';
 
     const project = await findOwnedProject(projectId, userId);
@@ -211,13 +211,9 @@ async function createCharacter(req, res) {
       );
     }
 
-    // STEP 2: ACCESS CHARACTERS TABLE
-
     stage = 'character_table_access';
 
     const charactersTable = getTable(CHARACTERS_TABLE);
-
-    // STEP 3: CREATE CHARACTER RECORD
 
     stage = 'character_creation';
 
@@ -229,8 +225,6 @@ async function createCharacter(req, res) {
       Gender: gender,
       CreatedAt: new Date().toISOString()
     });
-
-    // STEP 4: FORMAT RESPONSE
 
     stage = 'format_response';
 
@@ -400,9 +394,7 @@ async function updateCharacter(req, res) {
       updates.CharacterName = body.name.trim();
     }
 
-    if (
-      Object.prototype.hasOwnProperty.call(body, 'appearance')
-    ) {
+    if (Object.prototype.hasOwnProperty.call(body, 'appearance')) {
       if (
         typeof body.appearance !== 'string' ||
         body.appearance.length > MAX_APPEARANCE_LENGTH
