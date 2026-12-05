@@ -32,6 +32,8 @@ const mediaRetrievalRoutes = require('./routes/mediaRetrievalRoutes');
 
 const app = express();
 
+app.set('trust proxy', 1);
+
 app.disable('x-powered-by');
 
 const allowedOrigins = [
@@ -46,8 +48,6 @@ const allowedOrigins = [
 
 app.use(cors({
   origin(origin, callback) {
-    // Allow requests without an Origin header, such as
-    // server-to-server and command-line requests.
     if (!origin) {
       return callback(null, true);
     }
@@ -225,6 +225,7 @@ app.use('/api/media', mediaRetrievalRoutes);
 // ==========================================
 
 app.use('/api/admin', adminRoutes);
+
 // ==========================================
 // RENDER WORKER HEALTH CHECK
 // ==========================================
