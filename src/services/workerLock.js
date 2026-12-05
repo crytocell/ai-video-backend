@@ -9,6 +9,9 @@ const STORE_NAME = 'flow-ai-media';
 const LOCK_DURATION_MS = 5 * 60 * 1000;
 const LOCK_HEARTBEAT_MS = 60 * 1000;
 
+const HEARTBEAT_RETRIES = 3;
+const HEARTBEAT_RETRY_DELAYS = [2000, 4000, 8000];
+
 // ============================================
 // LOCK STORAGE
 // ============================================
@@ -55,12 +58,10 @@ function validateLockName(name) {
 function getLockKey(name) {
   validateLockName(name);
 
-  const hash = crypto
+  return `worker-locks/${crypto
     .createHash('sha256')
     .update(name)
-    .digest('hex');
-
-  return `worker-locks/${hash}.json`;
+    .digest('hex')}.json`;
 }
 
 // ============================================
@@ -92,7 +93,6 @@ async function acquireLock(name) {
     }
   );
 
-  // No existing lock: attempt atomic creation.
   if (!current) {
     const created = await store.setJSON(
       key,
@@ -117,7 +117,6 @@ async function acquireLock(name) {
 
   const currentLock = current.data;
 
-  // Existing lock has not expired.
   if (
     currentLock &&
     Number(currentLock.expiresAt) > Date.now()
@@ -128,7 +127,6 @@ async function acquireLock(name) {
     };
   }
 
-  // Cannot safely replace a lock without its ETag.
   if (!current.etag) {
     return {
       acquired: false,
@@ -136,7 +134,6 @@ async function acquireLock(name) {
     };
   }
 
-  // Replace expired lock using compare-and-swap.
   const replaced = await store.setJSON(
     key,
     lock,
@@ -242,7 +239,6 @@ async function releaseLock(lock) {
     }
   );
 
-  // Never release a lock owned by another worker.
   if (
     !current ||
     !current.data ||
@@ -269,6 +265,55 @@ async function releaseLock(lock) {
   return Boolean(
     result.modified && result.etag
   );
+}
+
+// ============================================
+// RETRY DELAY
+// ============================================
+
+function wait(ms) {
+  return new Promise(resolve => {
+    setTimeout(resolve, ms);
+  });
+}
+
+// ============================================
+// HEARTBEAT WITH RETRIES
+// ============================================
+
+async function renewLockWithRetries(lock) {
+  for (
+    let attempt = 0;
+    attempt <= HEARTBEAT_RETRIES;
+    attempt++
+  ) {
+    try {
+      const renewed = await renewLock(lock);
+
+      // False means ownership could not be confirmed.
+      // Never continue as though the lock is still safe.
+      if (!renewed) {
+        return false;
+      }
+
+      return true;
+    } catch (error) {
+      console.error(
+        `[WorkerLock] Renewal attempt ${attempt + 1} failed for ${lock.name}:`,
+        error.message
+      );
+
+      if (attempt === HEARTBEAT_RETRIES) {
+        return false;
+      }
+
+      await wait(
+        HEARTBEAT_RETRY_DELAYS[attempt]
+      );
+    }
+  }
+
+  return false;
 }
 
 // ============================================
@@ -318,7 +363,7 @@ async function withLock(name, task) {
 
     heartbeatPromise = (async () => {
       try {
-        const renewed = await renewLock(lock);
+        const renewed = await renewLockWithRetries(lock);
 
         if (!renewed) {
           lockLost = true;
@@ -327,13 +372,6 @@ async function withLock(name, task) {
             `[WorkerLock] Lock ownership lost: ${lock.name}`
           );
         }
-      } catch (error) {
-        lockLost = true;
-
-        console.error(
-          '[WorkerLock] Heartbeat failed:',
-          error.message
-        );
       } finally {
         heartbeatRunning = false;
       }
@@ -380,12 +418,10 @@ async function withLock(name, task) {
   } finally {
     clearInterval(timer);
 
-    // Wait for any heartbeat already in progress.
+    // Wait for any active heartbeat to finish.
     await heartbeatPromise;
 
-    // Always attempt release.
-    // releaseLock verifies ownership before changing
-    // anything, even if this worker lost its lock.
+    // Release only if this worker still owns the lock.
     try {
       const released = await releaseLock(lock);
 
@@ -400,7 +436,6 @@ async function withLock(name, task) {
         releaseError.message
       );
 
-      // Do not hide the original task error.
       if (!taskFailed) {
         throw releaseError;
       }
