@@ -4,7 +4,7 @@ const { getTable } = require('../config/database');
 
 const PROJECTS_TABLE = 'PROJECTS';
 const SCENES_TABLE = 'SCENES';
-const JOBS_TABLE = 'GENERATION_JOBS'; // Now maps to tbljqeqQaUSp2cQiW in database.js
+const JOBS_TABLE = 'GENERATION_JOBS'; // Maps to tbljqeqQaUSp2cQiW in database.js
 
 const MAX_PROMPT_LENGTH = 5000;
 const MAX_SCENE_DURATION = 8.5;
@@ -95,12 +95,18 @@ async function generateVideo(req, res, next) {
 
     const createdAt = new Date().toISOString();
 
+    // Fixed: Added Prompt, Duration, AspectRatio, Name to the payload
     const jobFields = {
+      Name: `Video generation - ${scene.id}`,
       UserId: String(userId),
       ProjectId: String(projectId),
       SceneId: String(scene.id),
       JobType: 'video',
       Status: 'Queued',
+      Prompt: cleanPrompt,
+      Duration: numericDuration,
+      AspectRatio: ratio,
+      Progress: 0,
       CreatedAt: createdAt
     };
 
