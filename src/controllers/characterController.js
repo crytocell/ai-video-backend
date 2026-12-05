@@ -69,19 +69,33 @@ async function findOwnedProject(projectId, userId) {
 
   const safeUserId = escapeFormulaString(userId);
 
-  // Exact same query as the working projectController
-  const records = await getTable(PROJECTS_TABLE)
-    .select({
-      filterByFormula:
-        `AND({UserId}='${safeUserId}', {Status}!='Archived')`,
-      pageSize: 100
-    })
-    .all();
+  try {
+    // Exact same query as the working projectController
+    const records = await getTable(PROJECTS_TABLE)
+      .select({
+        filterByFormula: `AND({UserId}='${safeUserId}', {Status}!='Archived')`,
+        pageSize: 100
+      })
+      .all();
 
-  return records.find(record =>
-    String(record.id) === String(projectId) &&
-    String(record.fields.UserId) === String(userId)
-  ) || null;
+    console.log(`[Project Lookup] Looking for Project ID: ${projectId} for User ID: ${userId}`);
+    console.log(`[Project Lookup] Found projects in DB:`, records.map(r => ({ id: r.id, userId: r.fields.UserId })));
+
+    const project = records.find(record =>
+      String(record.id) === String(projectId) &&
+      String(record.fields.UserId) === String(userId)
+    );
+
+    if (!project) {
+      console.log(`[Project Lookup] Project not found in the matching records.`);
+      return null;
+    }
+
+    return project;
+  } catch (error) {
+    console.error('[Project Lookup Error]', error.message, error.error);
+    throw error;
+  }
 }
 
 async function findOwnedCharacter(characterId, userId) {
