@@ -5,7 +5,7 @@ const Airtable = require('airtable');
 const env = require('./env');
 
 // ============================================
-// TABLE NAMES
+// TABLE NAMES AND IDS
 // ============================================
 
 const TABLES = Object.freeze({
@@ -55,13 +55,22 @@ function getTable(tableName) {
     );
   }
 
-  if (!Object.values(TABLES).includes(tableName)) {
+  // Accept logical table keys such as PROJECTS
+  // and configured Airtable table names or IDs.
+  const resolvedTable = Object.prototype.hasOwnProperty.call(
+    TABLES,
+    tableName
+  )
+    ? TABLES[tableName]
+    : tableName;
+
+  if (!Object.values(TABLES).includes(resolvedTable)) {
     throw new Error(
       `Unknown Airtable table: ${tableName}`
     );
   }
 
-  return base(tableName);
+  return base(resolvedTable);
 }
 
 // ============================================
