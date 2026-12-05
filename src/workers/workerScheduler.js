@@ -24,6 +24,10 @@ const {
 const DEFAULT_MONITOR_LIMIT = 5;
 const MAX_MONITOR_LIMIT = 20;
 
+// Keep video monitoring deliberately small because
+// Hugging Face uses long-lived SSE connections.
+const VIDEO_MONITOR_LIMIT = 1;
+
 // ============================================
 // LIMIT NORMALIZATION
 // ============================================
@@ -146,9 +150,15 @@ async function monitorJobs(
 // ============================================
 
 async function monitorActiveVideos(
-  limit = DEFAULT_MONITOR_LIMIT
+  limit = VIDEO_MONITOR_LIMIT
 ) {
-  const jobs = await getActiveJobs('video', limit);
+  const jobs = await getActiveJobs(
+    'video',
+    Math.min(
+      VIDEO_MONITOR_LIMIT,
+      normalizeLimit(limit)
+    )
+  );
 
   return monitorJobs(
     jobs,
@@ -231,10 +241,10 @@ async function runWorkerCycle(options = {}) {
         );
       }
 
-      // Monitor active video-generation jobs.
+      // Monitor one active video-generation job.
       try {
         cycle.videos = await monitorActiveVideos(
-          monitorLimit
+          VIDEO_MONITOR_LIMIT
         );
       } catch (error) {
         cycle.errors.push({
@@ -267,8 +277,6 @@ async function runWorkerCycle(options = {}) {
 
       cycle.finishedAt = new Date().toISOString();
 
-      // A cycle is successful only if every stage
-      // completed without reporting a failure.
       const queueSucceeded =
         cycle.queuedJob?.failed !== true;
 
@@ -302,6 +310,7 @@ async function runWorkerCycle(options = {}) {
 module.exports = {
   DEFAULT_MONITOR_LIMIT,
   MAX_MONITOR_LIMIT,
+  VIDEO_MONITOR_LIMIT,
   normalizeLimit,
   parseJob,
   getActiveJobs,
