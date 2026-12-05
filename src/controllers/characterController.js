@@ -5,15 +5,19 @@ const PROJECTS_TABLE = 'PROJECTS';
 const MAX_NAME_LENGTH = 80;
 const MAX_APPEARANCE_LENGTH = 2000;
 const ALLOWED_GENDERS = ['', 'Male', 'Female', 'Other'];
+
 function getUserId(req) {
   return req.user?.id || null;
 }
+
 function sendError(res, status, message) {
   return res.status(status).json({ success: false, message });
 }
+
 function isNotFound(error) {
   return error?.statusCode === 404 || error?.status === 404;
 }
+
 function formatCharacter(record) {
   const fields = record.fields || {};
   return {
@@ -28,11 +32,13 @@ function formatCharacter(record) {
     createdAt: fields.CreatedAt || null
   };
 }
+
 function escapeFormulaString(value) {
   return String(value)
     .replace(/\\/g, '\\\\')
     .replace(/'/g, "\\'");
 }
+
 function getAirtableErrorDetails(error, stage) {
   const airtableError = error?.error;
   return {
@@ -51,26 +57,36 @@ function getAirtableErrorDetails(error, stage) {
           : null
   };
 }
+
 // ============================================
 // PROJECT OWNERSHIP
 // ============================================
 async function findOwnedProject(projectId, userId) {
   if (!projectId || !userId) return null;
+  
+  const safeProjectId = escapeFormulaString(projectId);
+  const safeUserId = escapeFormulaString(userId);
+  
+  // Use a targeted filter formula to find the specific project owned by the user
   const records = await getTable(PROJECTS_TABLE)
-    .select({ maxRecords: 100 })
+    .select({
+      filterByFormula: `AND(RECORD_ID()='${safeProjectId}', {UserId}='${safeUserId}')`,
+      maxRecords: 1
+    })
     .firstPage();
-  const project = records.find(record =>
-    record.id === String(projectId)
-  );
+
+  const project = records[0];
+
   if (!project) return null;
-  if (
-    String(project.fields.UserId) !== String(userId) ||
-    String(project.fields.Status || 'Active').toLowerCase() !== 'active'
-  ) {
+  
+  // Verify the project status is Active
+  if (String(project.fields.Status || 'Active').toLowerCase() !== 'active') {
     return null;
   }
+  
   return project;
 }
+
 async function findOwnedCharacter(characterId, userId) {
   if (!characterId || !userId) return null;
   let character;
@@ -85,6 +101,7 @@ async function findOwnedCharacter(characterId, userId) {
   }
   return character;
 }
+
 // ============================================
 // CREATE CHARACTER
 // ============================================
@@ -172,6 +189,7 @@ async function createCharacter(req, res) {
     });
   }
 }
+
 // ============================================
 // GET CHARACTERS FOR A PROJECT
 // ============================================
@@ -209,6 +227,7 @@ async function getProjectCharacters(req, res) {
     return sendError(res, 500, 'Unable to retrieve project characters right now.');
   }
 }
+
 // ============================================
 // GET ONE CHARACTER
 // ============================================
@@ -232,6 +251,7 @@ async function getCharacter(req, res) {
     return sendError(res, 500, 'Unable to retrieve character right now.');
   }
 }
+
 // ============================================
 // UPDATE CHARACTER
 // ============================================
@@ -307,6 +327,7 @@ async function updateCharacter(req, res) {
     return sendError(res, 500, 'Unable to update character right now.');
   }
 }
+
 // ============================================
 // DELETE CHARACTER
 // ============================================
@@ -331,6 +352,7 @@ async function deleteCharacter(req, res) {
     return sendError(res, 500, 'Unable to delete character right now.');
   }
 }
+
 // ============================================
 // EXPORTS
 // ============================================
