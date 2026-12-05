@@ -78,7 +78,7 @@ function sendError(res, statusCode, message) {
 async function findUserByEmail(email) {
   const escapedEmail = escapeFormulaString(email);
 
-  const records = await getTable('USERS')
+  const records = await getTable('Users')
     .select({
       filterByFormula:
         `LOWER({Email})='${escapedEmail}'`,
@@ -150,7 +150,7 @@ async function register(req, res) {
 
     // Public registration always creates a normal user.
     // Never accept Role or Status from the request body.
-    const createdRecords = await getTable('USERS').create([
+    const createdRecords = await getTable('Users').create([
       {
         fields: {
           Name: name,
@@ -252,7 +252,7 @@ async function login(req, res) {
     }
 
     // Update last login.
-    const updatedRecords = await getTable('USERS').update([
+    const updatedRecords = await getTable('Users').update([
       {
         id: userRecord.id,
         fields: {
