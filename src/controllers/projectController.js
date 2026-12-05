@@ -1,408 +1,410 @@
-
 'use strict';
-
 const { getTable } = require('../config/database');
-
+const CHARACTERS_TABLE = 'CHARACTERS';
 const PROJECTS_TABLE = 'PROJECTS';
-
-const ALLOWED_ASPECT_RATIOS = [
-  '16:9',
-  '9:16',
-  '1:1'
-];
-
+const MAX_NAME_LENGTH = 80;
+const MAX_APPEARANCE_LENGTH = 2000;
+const ALLOWED_GENDERS = ['', 'Male', 'Female', 'Other'];
 // ============================================
 // HELPERS
 // ============================================
-
 function getUserId(req) {
   return req.user?.id ||
     req.user?.userId ||
     req.user?.user_id ||
     null;
 }
-
-function formatProject(record) {
-  const fields = record.fields || {};
-
-  return {
-    id: record.id,
-    userId: fields.UserId,
-    name: fields.ProjectName || '',
-    description: fields.Description || '',
-    status: fields.Status || 'Active',
-    aspectRatio: fields.AspectRatio || '16:9',
-    createdAt: fields.CreatedAt || null,
-    updatedAt: fields.UpdatedAt || null
-  };
-}
-
-function isValidAspectRatio(value) {
-  return ALLOWED_ASPECT_RATIOS.includes(value);
-}
-
 function sendError(res, status, message) {
   return res.status(status).json({
     success: false,
     message
   });
 }
-
+function isNotFound(error) {
+  return error?.statusCode === 404 ||
+    error?.status === 404;
+}
+function formatCharacter(record) {
+  const fields = record.fields || {};
+  return {
+    id: record.id,
+    userId: fields.UserId,
+    projectId: fields.ProjectId,
+    name: fields.CharacterName || '',
+    appearance: fields.Appearance || '',
+    gender: fields.Gender || '',
+    referenceImageKey: fields.ReferenceImageKey || null,
+    voiceId: fields.VoiceId || null,
+    createdAt: fields.CreatedAt || null
+  };
+}
+function escapeFormulaString(value) {
+  return String(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/'/g, "\\'");
+}
+function getAirtableErrorDetails(error, stage) {
+  const airtableError = error?.error;
+  return {
+    stage,
+    message: error?.message || 'Unknown error',
+    statusCode: error?.statusCode || error?.status || null,
+    airtableType:
+      typeof airtableError === 'object'
+        ? airtableError?.type || null
+        : null,
+    airtableMessage:
+      typeof airtableError === 'object'
+        ? airtableError?.message || null
+        : typeof airtableError === 'string'
+          ? airtableError
+          : null
+  };
+}
+// ============================================
+// PROJECT OWNERSHIP
+// Uses the same SELECT approach as projectController
+// ============================================
 async function findOwnedProject(projectId, userId) {
   if (!projectId || !userId) {
     return null;
   }
-
-  const record = await getTable(PROJECTS_TABLE).find(projectId);
-
-  if (!record) {
+  const safeUserId = escapeFormulaString(userId);
+  const records = await getTable(PROJECTS_TABLE)
+    .select({
+      filterByFormula:
+        `AND({UserId}='${safeUserId}', {Status}!='Archived')`,
+      pageSize: 100
+    })
+    .all();
+  const project = records.find(record =>
+    String(record.id) === String(projectId)
+  );
+  if (!project) {
     return null;
   }
-
-  if (String(record.fields.UserId) !== String(userId)) {
-    return null;
-  }
-
   if (
-    String(record.fields.Status || 'Active').toLowerCase() ===
-    'archived'
+    String(project.fields.UserId) !== String(userId) ||
+    String(project.fields.Status || 'Active').toLowerCase() !== 'active'
   ) {
     return null;
   }
-
-  return record;
+  return project;
 }
-
 // ============================================
-// CREATE PROJECT
-// POST /api/projects
+// CHARACTER OWNERSHIP
 // ============================================
-
-async function createProject(req, res) {
+async function findOwnedCharacter(characterId, userId) {
+  if (!characterId || !userId) {
+    return null;
+  }
+  let character;
   try {
+    character = await getTable(CHARACTERS_TABLE).find(characterId);
+  } catch (error) {
+    if (isNotFound(error)) {
+      return null;
+    }
+    throw error;
+  }
+  if (
+    String(character.fields.UserId) !== String(userId)
+  ) {
+    return null;
+  }
+  return character;
+}
+// ============================================
+// CREATE CHARACTER
+// ============================================
+async function createCharacter(req, res) {
+  let stage = 'starting';
+  try {
+    stage = 'authentication';
     const userId = getUserId(req);
-
     if (!userId) {
       return sendError(res, 401, 'Authentication required.');
     }
-
+    stage = 'input_validation';
     const {
+      projectId,
       name,
-      description = '',
-      aspectRatio = '16:9'
+      appearance = '',
+      gender = ''
     } = req.body || {};
-
+    if (!projectId) {
+      return sendError(res, 400, 'Project ID is required.');
+    }
     if (
       typeof name !== 'string' ||
       name.trim().length < 2 ||
-      name.trim().length > 100
+      name.trim().length > MAX_NAME_LENGTH
     ) {
       return sendError(
         res,
         400,
-        'Project name must be between 2 and 100 characters.'
+        `Character name must be between 2 and ${MAX_NAME_LENGTH} characters.`
       );
     }
-
     if (
-      typeof description !== 'string' ||
-      description.length > 2000
+      typeof appearance !== 'string' ||
+      appearance.length > MAX_APPEARANCE_LENGTH
     ) {
       return sendError(
         res,
         400,
-        'Description must not exceed 2000 characters.'
+        `Appearance must be a string of no more than ${MAX_APPEARANCE_LENGTH} characters.`
       );
     }
-
-    if (!isValidAspectRatio(aspectRatio)) {
+    if (
+      typeof gender !== 'string' ||
+      !ALLOWED_GENDERS.includes(gender)
+    ) {
       return sendError(
         res,
         400,
-        'Invalid aspect ratio. Use 16:9, 9:16, or 1:1.'
+        'Gender must be Male, Female, Other, or empty.'
       );
     }
-
-    const now = new Date().toISOString();
-
-    const records = await getTable(PROJECTS_TABLE).create([
-      {
-        fields: {
-          ProjectName: name.trim(),
-          UserId: String(userId),
-          Description: description.trim(),
-          Status: 'Active',
-          AspectRatio: aspectRatio,
-          CreatedAt: now,
-          UpdatedAt: now
-        }
-      }
-    ]);
-
+    stage = 'project_lookup';
+    const project = await findOwnedProject(projectId, userId);
+    if (!project) {
+      return sendError(
+        res,
+        404,
+        'Project not found or unavailable.'
+      );
+    }
+    stage = 'character_table_access';
+    const charactersTable = getTable(CHARACTERS_TABLE);
+    stage = 'character_creation';
+    const record = await charactersTable.create({
+      CharacterName: name.trim(),
+      UserId: String(userId),
+      ProjectId: String(projectId),
+      Appearance: appearance.trim(),
+      Gender: gender,
+      CreatedAt: new Date().toISOString()
+    });
     return res.status(201).json({
       success: true,
-      message: 'Project created successfully.',
-      project: formatProject(records[0])
+      message: 'Character created successfully.',
+      character: formatCharacter(record)
     });
-
   } catch (error) {
-    console.error('Create project error:', error);
-
-    return sendError(
-      res,
-      500,
-      'Unable to create project right now.'
+    const details = getAirtableErrorDetails(error, stage);
+    console.error(
+      '[Character] Create diagnostic:',
+      details,
+      error?.stack || ''
     );
+    return res.status(500).json({
+      success: false,
+      message: 'Character creation failed.',
+      debug: details
+    });
   }
 }
-
 // ============================================
-// GET ALL USER PROJECTS
-// GET /api/projects
+// GET CHARACTERS FOR A PROJECT
 // ============================================
-
-async function getProjects(req, res) {
+async function getProjectCharacters(req, res) {
   try {
     const userId = getUserId(req);
-
     if (!userId) {
       return sendError(res, 401, 'Authentication required.');
     }
-
-    const safeUserId = String(userId)
-      .replace(/\\/g, '\\\\')
-      .replace(/'/g, "\\'");
-
-    const records = await getTable(PROJECTS_TABLE)
+    const { projectId } = req.params;
+    if (!projectId) {
+      return sendError(res, 400, 'Project ID is required.');
+    }
+    const project = await findOwnedProject(projectId, userId);
+    if (!project) {
+      return sendError(
+        res,
+        404,
+        'Project not found or unavailable.'
+      );
+    }
+    const safeUserId = escapeFormulaString(userId);
+    const safeProjectId = escapeFormulaString(projectId);
+    const records = await getTable(CHARACTERS_TABLE)
       .select({
         filterByFormula:
-          `AND({UserId}='${safeUserId}', {Status}!='Archived')`,
+          `AND({UserId}='${safeUserId}', {ProjectId}='${safeProjectId}')`,
         sort: [
           {
-            field: 'UpdatedAt',
-            direction: 'desc'
+            field: 'CreatedAt',
+            direction: 'asc'
           }
         ],
         pageSize: 100
       })
       .all();
-
     return res.status(200).json({
       success: true,
       count: records.length,
-      projects: records.map(formatProject)
+      characters: records.map(formatCharacter)
     });
-
   } catch (error) {
-    console.error('Get projects error:', error);
-
+    console.error('[Character] List failed:', error);
     return sendError(
       res,
       500,
-      'Unable to retrieve projects right now.'
+      'Unable to retrieve project characters right now.'
     );
   }
 }
-
 // ============================================
-// GET ONE PROJECT
-// GET /api/projects/:projectId
+// GET ONE CHARACTER
 // ============================================
-
-async function getProject(req, res) {
+async function getCharacter(req, res) {
   try {
     const userId = getUserId(req);
-    const { projectId } = req.params;
-
     if (!userId) {
       return sendError(res, 401, 'Authentication required.');
     }
-
-    const project = await findOwnedProject(projectId, userId);
-
-    if (!project) {
-      return sendError(res, 404, 'Project not found.');
+    const { characterId } = req.params;
+    const character = await findOwnedCharacter(
+      characterId,
+      userId
+    );
+    if (!character) {
+      return sendError(res, 404, 'Character not found.');
     }
-
     return res.status(200).json({
       success: true,
-      project: formatProject(project)
+      character: formatCharacter(character)
     });
-
   } catch (error) {
-    console.error('Get project error:', error);
-
-    if (error.statusCode === 404) {
-      return sendError(res, 404, 'Project not found.');
-    }
-
+    console.error('[Character] Get failed:', error);
     return sendError(
       res,
       500,
-      'Unable to retrieve this project.'
+      'Unable to retrieve character right now.'
     );
   }
 }
-
 // ============================================
-// UPDATE PROJECT
-// PUT /api/projects/:projectId
+// UPDATE CHARACTER
 // ============================================
-
-async function updateProject(req, res) {
+async function updateCharacter(req, res) {
   try {
     const userId = getUserId(req);
-    const { projectId } = req.params;
-
     if (!userId) {
       return sendError(res, 401, 'Authentication required.');
     }
-
-    const project = await findOwnedProject(projectId, userId);
-
-    if (!project) {
-      return sendError(res, 404, 'Project not found.');
+    const { characterId } = req.params;
+    const character = await findOwnedCharacter(
+      characterId,
+      userId
+    );
+    if (!character) {
+      return sendError(res, 404, 'Character not found.');
     }
-
-    const {
-      name,
-      description,
-      aspectRatio
-    } = req.body || {};
-
+    const body = req.body || {};
     const updates = {};
-
-    if (name !== undefined) {
+    if (Object.prototype.hasOwnProperty.call(body, 'name')) {
       if (
-        typeof name !== 'string' ||
-        name.trim().length < 2 ||
-        name.trim().length > 100
+        typeof body.name !== 'string' ||
+        body.name.trim().length < 2 ||
+        body.name.trim().length > MAX_NAME_LENGTH
       ) {
         return sendError(
           res,
           400,
-          'Project name must be between 2 and 100 characters.'
+          `Character name must be between 2 and ${MAX_NAME_LENGTH} characters.`
         );
       }
-
-      updates.ProjectName = name.trim();
+      updates.CharacterName = body.name.trim();
     }
-
-    if (description !== undefined) {
+    if (Object.prototype.hasOwnProperty.call(body, 'appearance')) {
       if (
-        typeof description !== 'string' ||
-        description.length > 2000
+        typeof body.appearance !== 'string' ||
+        body.appearance.length > MAX_APPEARANCE_LENGTH
       ) {
         return sendError(
           res,
           400,
-          'Description must not exceed 2000 characters.'
+          `Appearance must be a string of no more than ${MAX_APPEARANCE_LENGTH} characters.`
         );
       }
-
-      updates.Description = description.trim();
+      updates.Appearance = body.appearance.trim();
     }
-
-    if (aspectRatio !== undefined) {
-      if (!isValidAspectRatio(aspectRatio)) {
+    if (Object.prototype.hasOwnProperty.call(body, 'gender')) {
+      if (
+        typeof body.gender !== 'string' ||
+        !ALLOWED_GENDERS.includes(body.gender)
+      ) {
         return sendError(
           res,
           400,
-          'Invalid aspect ratio. Use 16:9, 9:16, or 1:1.'
+          'Gender must be Male, Female, Other, or empty.'
         );
       }
-
-      updates.AspectRatio = aspectRatio;
+      updates.Gender = body.gender;
     }
-
     if (Object.keys(updates).length === 0) {
       return sendError(
         res,
         400,
-        'Provide at least one valid field to update.'
+        'No valid character fields were provided for update.'
       );
     }
-
-    updates.UpdatedAt = new Date().toISOString();
-
-    const updatedRecords = await getTable(PROJECTS_TABLE).update([
-      {
-        id: project.id,
-        fields: updates
-      }
-    ]);
-
+    const updatedRecord = await getTable(CHARACTERS_TABLE)
+      .update(characterId, updates);
     return res.status(200).json({
       success: true,
-      message: 'Project updated successfully.',
-      project: formatProject(updatedRecords[0])
+      message: 'Character updated successfully.',
+      character: formatCharacter(updatedRecord)
     });
-
   } catch (error) {
-    console.error('Update project error:', error);
-
+    console.error('[Character] Update failed:', error);
     return sendError(
       res,
       500,
-      'Unable to update project right now.'
+      'Unable to update character right now.'
     );
   }
 }
-
 // ============================================
-// ARCHIVE PROJECT
-// DELETE /api/projects/:projectId
+// DELETE CHARACTER
 // ============================================
-
-async function deleteProject(req, res) {
+async function deleteCharacter(req, res) {
   try {
     const userId = getUserId(req);
-    const { projectId } = req.params;
-
     if (!userId) {
       return sendError(res, 401, 'Authentication required.');
     }
-
-    const project = await findOwnedProject(projectId, userId);
-
-    if (!project) {
-      return sendError(res, 404, 'Project not found.');
+    const { characterId } = req.params;
+    const character = await findOwnedCharacter(
+      characterId,
+      userId
+    );
+    if (!character) {
+      return sendError(res, 404, 'Character not found.');
     }
-
-    await getTable(PROJECTS_TABLE).update([
-      {
-        id: project.id,
-        fields: {
-          Status: 'Archived',
-          UpdatedAt: new Date().toISOString()
-        }
-      }
-    ]);
-
+    await getTable(CHARACTERS_TABLE).destroy(characterId);
     return res.status(200).json({
       success: true,
-      message: 'Project archived successfully.'
+      message: 'Character deleted successfully.'
     });
-
   } catch (error) {
-    console.error('Archive project error:', error);
-
+    console.error('[Character] Delete failed:', error);
     return sendError(
       res,
       500,
-      'Unable to archive project right now.'
+      'Unable to delete character right now.'
     );
   }
 }
-
 // ============================================
 // EXPORTS
 // ============================================
-
 module.exports = {
-  createProject,
-  getProjects,
-  getProject,
-  updateProject,
-  deleteProject
+  createCharacter,
+  getProjectCharacters,
+  getCharacter,
+  updateCharacter,
+  deleteCharacter
 };
