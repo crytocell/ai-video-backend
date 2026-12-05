@@ -4,7 +4,7 @@ const { getTable } = require('../config/database');
 
 const PROJECTS_TABLE = 'PROJECTS';
 const SCENES_TABLE = 'SCENES';
-const JOBS_TABLE = 'JOBS'; // Changed from GENERATION_JOBS to JOBS to match your Airtable tab
+const JOBS_TABLE = 'GENERATION_JOBS'; // Now maps to tbljqeqQaUSp2cQiW in database.js
 
 const MAX_PROMPT_LENGTH = 5000;
 const MAX_SCENE_DURATION = 8.5;
