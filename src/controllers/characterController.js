@@ -86,17 +86,17 @@ async function findOwnedProject(projectId, userId) {
     return null;
   }
 
-  const safeProjectId = escapeFormulaString(projectId);
+  let project;
 
-  const records = await getTable(PROJECTS_TABLE)
-    .select({
-      filterByFormula:
-        `RECORD_ID()='${safeProjectId}'`,
-      maxRecords: 1
-    })
-    .firstPage();
+  try {
+    project = await getTable(PROJECTS_TABLE).find(projectId);
+  } catch (error) {
+    if (isNotFound(error)) {
+      return null;
+    }
 
-  const project = records[0];
+    throw error;
+  }
 
   if (!project) {
     return null;
