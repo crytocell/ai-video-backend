@@ -5,7 +5,6 @@ const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
-const { ipKeyGenerator } = require('express-rate-limit');
 
 const env = require('./config/env');
 const { checkDatabase } = require('./config/database');
@@ -102,16 +101,14 @@ const apiLimiter = rateLimit({
   legacyHeaders: false,
 
   keyGenerator(req) {
-    const clientIp =
+    const clientIp = (
       req.get('x-nf-client-connection-ip') ||
       req.ip ||
-      req.socket?.remoteAddress;
+      req.socket?.remoteAddress ||
+      'unknown-client'
+    ).trim();
 
-    if (!clientIp) {
-      return 'unknown-client';
-    }
-
-    return ipKeyGenerator(clientIp);
+    return clientIp;
   },
 
   message: {
