@@ -4,7 +4,7 @@ const { getTable } = require('../config/database');
 
 const PROJECTS_TABLE = 'PROJECTS';
 const SCENES_TABLE = 'SCENES';
-const JOBS_TABLE = 'GENERATION_JOBS';
+const JOBS_TABLE = 'tbljqeqQaUSp2cQiW'; // Hardcoded Table ID
 
 const MAX_PROMPT_LENGTH = 5000;
 const MAX_SCENE_DURATION = 8.5;
@@ -95,21 +95,17 @@ async function generateVideo(req, res, next) {
 
     const createdAt = new Date().toISOString();
 
+    // Removed Progress and Attempt to ensure no schema mismatches
     const jobFields = {
       UserId: String(userId),
       ProjectId: String(projectId),
       SceneId: String(scene.id),
       JobType: 'video',
       Status: 'Queued',
-      Progress: 0,
-      Attempt: 0,
       CreatedAt: createdAt
     };
 
     const job = await getTable(JOBS_TABLE).create(jobFields);
-
-    // We are removing this update line to see if it's the cause of the 403
-    // await getTable(SCENES_TABLE).update(scene.id, { Status: 'Queued' });
 
     return res.status(202).json({
       success: true,
