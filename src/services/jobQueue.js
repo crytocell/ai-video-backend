@@ -39,12 +39,12 @@ function formatJob(record) {
     provider: fields.Provider || null,
     providerTaskId: fields.ProviderTaskId || null,
     model: fields.Model || null,
-    prompt: fields.Prompt || '',
+    prompt: fields.Prompt || '', // Kept for backward compat if a Prompt field exists
     duration: Number(fields.Duration || 0),
     aspectRatio: fields.AspectRatio || '16:9',
     status: fields.Status || 'Queued',
     progress: Number(fields.Progress || 0),
-    workerAttempts: Number(fields.Attempt || 0), // Changed to 'Attempt' based on your Airtable schema
+    workerAttempts: Number(fields.Attempt || 0), 
     inputPayload: parseJSON(fields.InputPayload),
     outputPayload: parseJSON(fields.OutputPayload),
     error: fields.Error || null,
@@ -52,8 +52,8 @@ function formatJob(record) {
     videoUrl: fields.VideoUrl || null,
     idempotencyKey: fields.IdempotencyKey || null,
     createdAt: fields.CreatedAt || null,
-    workerStartedAt: fields.StartedAt || null,   // Changed to 'StartedAt' based on your Airtable schema
-    workerHeartbeatAt: fields.HeartbeatAt || null, // Changed to 'HeartbeatAt' based on your Airtable schema
+    workerStartedAt: fields.StartedAt || null,   
+    workerHeartbeatAt: fields.HeartbeatAt || null, 
     completedAt: fields.CompletedAt || null
   };
 }
@@ -83,7 +83,7 @@ function buildCreateFields(input) {
     JobType: input.jobType,
     Status: 'Queued',
     Progress: 0,
-    Attempt: 0, // Changed to 'Attempt'
+    Attempt: 0, 
     InputPayload: JSON.stringify(input.inputPayload || {}),
     OutputPayload: JSON.stringify({}),
     CreatedAt: now
@@ -122,7 +122,6 @@ async function createJob(input) {
 async function getJob(jobId) {
   if (!jobId) throw new Error('Job ID is required.');
 
-  // Bypassing .find() to avoid 403 NOT_AUTHORIZED errors
   const records = await getJobsTable().select({ maxRecords: 100 }).firstPage();
   const record = records.find(r => String(r.id) === String(jobId));
   
@@ -141,18 +140,18 @@ function buildUpdateFields(updates) {
     provider: 'Provider',
     providerTaskId: 'ProviderTaskId',
     model: 'Model',
-    prompt: 'Prompt',
+    // REMOVED: prompt: 'Prompt', 
     duration: 'Duration',
     aspectRatio: 'AspectRatio',
     status: 'Status',
     progress: 'Progress',
-    workerAttempts: 'Attempt',       // Changed to 'Attempt'
+    workerAttempts: 'Attempt',       
     error: 'Error',
     storageKey: 'StorageKey',
     videoUrl: 'VideoUrl',
     idempotencyKey: 'IdempotencyKey',
-    workerStartedAt: 'StartedAt',    // Changed to 'StartedAt'
-    workerHeartbeatAt: 'HeartbeatAt', // Changed to 'HeartbeatAt'
+    workerStartedAt: 'StartedAt',    
+    workerHeartbeatAt: 'HeartbeatAt', 
     completedAt: 'CompletedAt'
   };
 
