@@ -1,4 +1,3 @@
-
 'use strict';
 
 const Airtable = require('airtable');
@@ -11,10 +10,10 @@ const env = require('./env');
 const TABLES = Object.freeze({
   USERS: 'Users',
   PROJECTS: 'tblAhkOFFtE9oNTAK',
-CHARACTERS: 'tbl9F2l2TMhk5OXcZ',
+  CHARACTERS: 'tbl9F2l2TMhk5OXcZ',
   CHARACTER_VOICES: 'CharacterVoices',
   SCENES: 'Scenes',
-  GENERATION_JOBS: 'GenerationJobs',
+  GENERATION_JOBS: 'tbljqeqQaUSp2cQiW', // Hardcoded correct Table ID for JOBS
   GENERATED_ASSETS: 'GeneratedAssets',
   PROVIDER_CONFIGS: 'ProviderConfigs',
   WEBHOOK_EVENTS: 'WebhookEvents'
