@@ -4,7 +4,7 @@ const { getTable } = require('../config/database');
 
 const PROJECTS_TABLE = 'PROJECTS';
 const SCENES_TABLE = 'SCENES';
-const JOBS_TABLE = 'tbljqeqQaUSp2cQiW'; // Hardcoded Table ID
+const JOBS_TABLE = 'JOBS'; // Changed from GENERATION_JOBS to JOBS to match your Airtable tab
 
 const MAX_PROMPT_LENGTH = 5000;
 const MAX_SCENE_DURATION = 8.5;
@@ -95,7 +95,6 @@ async function generateVideo(req, res, next) {
 
     const createdAt = new Date().toISOString();
 
-    // Removed Progress and Attempt to ensure no schema mismatches
     const jobFields = {
       UserId: String(userId),
       ProjectId: String(projectId),
