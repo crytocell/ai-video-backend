@@ -4,7 +4,7 @@ const { getTable } = require('../config/database');
 
 const PROJECTS_TABLE = 'PROJECTS';
 const SCENES_TABLE = 'SCENES';
-const JOBS_TABLE = 'GENERATION_JOBS'; // Maps to tbljqeqQaUSp2cQiW in database.js
+const JOBS_TABLE = 'GENERATION_JOBS'; 
 
 const MAX_PROMPT_LENGTH = 5000;
 const MAX_SCENE_DURATION = 8.5;
@@ -95,17 +95,23 @@ async function generateVideo(req, res, next) {
 
     const createdAt = new Date().toISOString();
 
-    // REMOVED: Name: `Video generation - ${scene.id}`, (This column doesn't exist in your Airtable)
+    // Save the prompt inside InputPayload since there is no Prompt column in Airtable
+    const inputPayload = {
+      prompt: cleanPrompt,
+      duration: numericDuration,
+      aspectRatio: ratio,
+      projectId,
+      sceneId
+    };
+
     const jobFields = {
       UserId: String(userId),
       ProjectId: String(projectId),
       SceneId: String(scene.id),
       JobType: 'video',
       Status: 'Queued',
-      Prompt: cleanPrompt,
-      Duration: numericDuration,
-      AspectRatio: ratio,
       Progress: 0,
+      InputPayload: JSON.stringify(inputPayload), // This is the correct field for the prompt
       CreatedAt: createdAt
     };
 
