@@ -54,6 +54,30 @@ function escapeFormulaString(value) {
 }
 
 // ============================================
+// DIAGNOSTIC HELPER
+// ============================================
+
+function getAirtableErrorDetails(error, stage) {
+  const airtableError = error?.error;
+
+  return {
+    stage,
+    message: error?.message || 'Unknown error',
+    statusCode: error?.statusCode || error?.status || null,
+    airtableType:
+      typeof airtableError === 'object'
+        ? airtableError?.type || null
+        : null,
+    airtableMessage:
+      typeof airtableError === 'object'
+        ? airtableError?.message || null
+        : typeof airtableError === 'string'
+          ? airtableError
+          : null
+  };
+}
+
+// ============================================
 // OWNERSHIP CHECKS
 // ============================================
 
@@ -111,16 +135,22 @@ async function findOwnedCharacter(characterId, userId) {
 }
 
 // ============================================
-// CREATE CHARACTER
+// CREATE CHARACTER WITH DIAGNOSTICS
 // ============================================
 
 async function createCharacter(req, res) {
+  let stage = 'starting';
+
   try {
+    stage = 'authentication';
+
     const userId = getUserId(req);
 
     if (!userId) {
       return sendError(res, 401, 'Authentication required.');
     }
+
+    stage = 'input_validation';
 
     const {
       projectId,
@@ -167,6 +197,10 @@ async function createCharacter(req, res) {
       );
     }
 
+    // STEP 1: CHECK PROJECT ACCESS
+
+    stage = 'project_lookup';
+
     const project = await findOwnedProject(projectId, userId);
 
     if (!project) {
@@ -177,7 +211,17 @@ async function createCharacter(req, res) {
       );
     }
 
-    const record = await getTable(CHARACTERS_TABLE).create({
+    // STEP 2: ACCESS CHARACTERS TABLE
+
+    stage = 'character_table_access';
+
+    const charactersTable = getTable(CHARACTERS_TABLE);
+
+    // STEP 3: CREATE CHARACTER RECORD
+
+    stage = 'character_creation';
+
+    const record = await charactersTable.create({
       CharacterName: name.trim(),
       UserId: String(userId),
       ProjectId: String(projectId),
@@ -186,6 +230,10 @@ async function createCharacter(req, res) {
       CreatedAt: new Date().toISOString()
     });
 
+    // STEP 4: FORMAT RESPONSE
+
+    stage = 'format_response';
+
     return res.status(201).json({
       success: true,
       message: 'Character created successfully.',
@@ -193,20 +241,18 @@ async function createCharacter(req, res) {
     });
 
   } catch (error) {
-    console.error('[Character] Create failed:', {
-      message: error.message,
-      statusCode: error.statusCode,
-      error: error.error,
-      stack: error.stack
-    });
+    const details = getAirtableErrorDetails(error, stage);
+
+    console.error(
+      '[Character] Create diagnostic:',
+      details,
+      error?.stack || ''
+    );
 
     return res.status(500).json({
       success: false,
-      message: 'Unable to create character right now.',
-      debug: {
-        error: error.message || 'Unknown error',
-        statusCode: error.statusCode || null
-      }
+      message: 'Character creation failed.',
+      debug: details
     });
   }
 }
