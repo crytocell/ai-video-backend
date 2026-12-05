@@ -64,28 +64,25 @@ function getAirtableErrorDetails(error, stage) {
 async function findOwnedProject(projectId, userId) {
   if (!projectId || !userId) return null;
   
-  const safeProjectId = escapeFormulaString(projectId);
-  const safeUserId = escapeFormulaString(userId);
-  
   try {
-    // Use ARRAYJOIN to handle UserId whether it is a plain text field or a linked record field
-    const records = await getTable(PROJECTS_TABLE)
-      .select({
-        filterByFormula: `AND(RECORD_ID()='${safeProjectId}', FIND('${safeUserId}', ARRAYJOIN({UserId})))`,
-        maxRecords: 1
-      })
-      .firstPage();
-
-    const project = records[0];
+    // 1. Directly fetch the record by its ID
+    const project = await getTable(PROJECTS_TABLE).find(projectId);
 
     if (!project) {
-      console.log(`[Project Lookup] No record found for projectId: ${projectId} and userId: ${userId}`);
+      console.log(`[Project Lookup] Project ID ${projectId} does not exist.`);
       return null;
     }
-    
-    // Verify the project status is Active
-    if (String(project.fields.Status || 'Active').toLowerCase() !== 'active') {
-      console.log(`[Project Lookup] Project found but status is not Active: ${project.fields.Status}`);
+
+    // 2. Verify ownership
+    if (String(project.fields.UserId) !== String(userId)) {
+      console.log(`[Project Lookup] Owner mismatch. Expected: ${userId}, Found: ${project.fields.UserId}`);
+      return null;
+    }
+
+    // 3. Verify status
+    const status = String(project.fields.Status || 'Active').toLowerCase();
+    if (status !== 'active') {
+      console.log(`[Project Lookup] Project status is not active: ${project.fields.Status}`);
       return null;
     }
     
