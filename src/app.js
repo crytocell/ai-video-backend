@@ -267,7 +267,26 @@ app.get('/api/health/render-worker', async (req, res) => {
     });
   }
 });
+// ==========================================
+// WORKER CRON TRIGGER
+// ==========================================
+app.post('/api/cron/worker', async (req, res) => {
+  try {
+    const workerSecret = req.headers['x-worker-secret'];
+    // Ensure this matches the WORKER_SECRET in your env variables
+    if (!workerSecret || workerSecret !== process.env.WORKER_SECRET) {
+      return res.status(401).json({ success: false, message: 'Unauthorized.' });
+    }
 
+    const { runWorkerCycle } = require('./workers/workerScheduler');
+    const result = await runWorkerCycle();
+    
+    return res.status(200).json({ success: true, result });
+  } catch (error) {
+    console.error('Cron Worker Error:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
 // ==========================================
 // 404 HANDLER
 // ==========================================
