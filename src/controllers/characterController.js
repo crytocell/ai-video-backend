@@ -7,7 +7,10 @@ const MAX_APPEARANCE_LENGTH = 2000;
 const ALLOWED_GENDERS = ['', 'Male', 'Female', 'Other'];
 
 function getUserId(req) {
-  return req.user?.id || null;
+  return req.user?.id ||
+    req.user?.userId ||
+    req.user?.user_id ||
+    null;
 }
 
 function sendError(res, status, message) {
@@ -63,39 +66,22 @@ function getAirtableErrorDetails(error, stage) {
 // ============================================
 async function findOwnedProject(projectId, userId) {
   if (!projectId || !userId) return null;
-  
-  try {
-    // Hardcode the table ID to bypass any mapping issues in database.js
-    const records = await getTable('tblAhkOFFtE9oNTAK')
-      .select({ maxRecords: 100 })
-      .firstPage();
 
-    // Search the array for the exact project ID
-    const project = records.find(record => String(record.id) === String(projectId));
+  const safeUserId = escapeFormulaString(userId);
 
-    if (!project) {
-      console.log(`[Project Lookup] Project ID ${projectId} does not exist. Found IDs:`, records.map(r => r.id));
-      return null;
-    }
+  // Exact same query as the working projectController
+  const records = await getTable(PROJECTS_TABLE)
+    .select({
+      filterByFormula:
+        `AND({UserId}='${safeUserId}', {Status}!='Archived')`,
+      pageSize: 100
+    })
+    .all();
 
-    // Verify ownership
-    if (String(project.fields.UserId) !== String(userId)) {
-      console.log(`[Project Lookup] Owner mismatch. Expected: ${userId}, Found: ${project.fields.UserId}`);
-      return null;
-    }
-
-    // Verify status (allow Active or blank)
-    const status = String(project.fields.Status || 'Active').toLowerCase();
-    if (status !== 'active') {
-      console.log(`[Project Lookup] Project status is not active: ${project.fields.Status}`);
-      return null;
-    }
-    
-    return project;
-  } catch (error) {
-    console.error('[Project Lookup Error]', error.message, error.error);
-    throw error;
-  }
+  return records.find(record =>
+    String(record.id) === String(projectId) &&
+    String(record.fields.UserId) === String(userId)
+  ) || null;
 }
 
 async function findOwnedCharacter(characterId, userId) {
